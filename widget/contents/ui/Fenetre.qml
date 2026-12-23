@@ -5,9 +5,12 @@ import org.kde.kirigami as Kirigami
 Item {
     id: f
     property var w
-    readonly property color violet: "#EDEDED"
-    readonly property color pale: "#EDEDED"
-    readonly property color trait: "#3A3A3E"
+    // les dessins ont la couleur du thème (rouge, bleu, blanc ou violet), les textes celle du texte
+    readonly property color dessin: Kirigami.Theme.highlightColor
+    readonly property color pale: Kirigami.Theme.textColor
+    readonly property color sombre: Kirigami.Theme.backgroundColor
+    readonly property color trait: Qt.alpha(dessin, 0.25)
+    readonly property color creux: Qt.alpha(dessin, 0.08)
     readonly property real petit: Kirigami.Theme.defaultFont.pointSize * 0.85
     readonly property var modes: [
         { id: "nc", nom: "Réduction de bruit" },
@@ -24,7 +27,7 @@ Item {
     implicitHeight: Layout.preferredHeight
 
     component Mot: Text {
-        color: "white"
+        color: f.pale
         font.family: Kirigami.Theme.defaultFont.family
         font.pointSize: Kirigami.Theme.defaultFont.pointSize
     }
@@ -58,7 +61,7 @@ Item {
                 spacing: 0
                 Mot {
                     text: f.w.batterie >= 0 ? f.w.batterie + " %" : "—"
-                    color: f.w.batterie >= 0 && f.w.batterie < 20 ? "#ff3b5c" : "white"
+                    color: f.w.batterie >= 0 && f.w.batterie < 20 ? Kirigami.Theme.negativeTextColor : f.pale
                     font.pointSize: Kirigami.Theme.defaultFont.pointSize * 2.2
                     font.weight: Font.DemiBold
                     font.features: ({ "tnum": 1 })
@@ -90,22 +93,15 @@ Item {
                         width: Kirigami.Units.gridUnit * 2.4
                         height: Kirigami.Units.gridUnit * 1.3
                         radius: height / 2
-                        color: "#141416"
+                        color: f.w.arret ? f.dessin : f.creux
                         border.color: f.trait
-                        gradient: f.w.arret ? degrade : null
-                        Gradient {
-                            id: degrade
-                            orientation: Gradient.Horizontal
-                            GradientStop { position: 0; color: "#EDEDED" }
-                            GradientStop { position: 1; color: "#EDEDED" }
-                        }
                         Rectangle {
                             width: parent.height - 6
                             height: width
                             radius: width / 2
                             y: 3
                             x: f.w.arret ? parent.width - width - 3 : 3
-                            color: f.w.arret ? "#0B0B0C" : f.pale
+                            color: f.w.arret ? f.sombre : f.dessin
                             Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
                         }
                     }
@@ -118,7 +114,7 @@ Item {
             Layout.fillWidth: true
             implicitHeight: rangee.implicitHeight + 6
             radius: Kirigami.Units.cornerRadius * 3
-            color: "#141416"
+            color: f.creux
             border.color: f.trait
             Rectangle {
                 visible: f.actif >= 0
@@ -128,11 +124,7 @@ Item {
                 width: (parent.width - 6) / 3
                 x: 3 + Math.max(0, f.actif) * width
                 radius: parent.radius - 3
-                gradient: Gradient {
-                    orientation: Gradient.Horizontal
-                    GradientStop { position: 0; color: "#EDEDED" }
-                    GradientStop { position: 1; color: "#EDEDED" }
-                }
+                color: f.dessin
                 Behavior on x { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
             }
             RowLayout {
@@ -160,14 +152,14 @@ Item {
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 width: Kirigami.Units.iconSizes.smallMedium; height: width
                                 mode: modelData.id
-                                couleur: index === f.actif ? "#0B0B0C" : f.pale
+                                couleur: index === f.actif ? f.sombre : f.dessin
                             }
                             Mot {
                                 width: parent.width
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
                                 text: modelData.nom
-                                color: index === f.actif ? "#0B0B0C" : f.pale
+                                color: index === f.actif ? f.sombre : f.pale
                                 font.pointSize: f.petit
                                 font.weight: index === f.actif ? Font.DemiBold : Font.Normal
                             }
@@ -180,7 +172,6 @@ Item {
         Mot {
             Layout.alignment: Qt.AlignRight
             text: "Plus de réglages…"
-            color: f.violet
             font.underline: zone.containsMouse
             MouseArea {
                 id: zone

@@ -1,8 +1,6 @@
-import QtQuick
+import org.kde.kirigami as Kirigami
 
-Image {
-    source: Qt.resolvedUrl("../icons/casque.svg")
-    sourceSize.width: width
-    sourceSize.height: height
-    smooth: true
+Teinte {
+    source: "../icons/casque.svg"
+    color: Kirigami.Theme.highlightColor
 }

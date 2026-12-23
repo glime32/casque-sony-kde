@@ -25,6 +25,6 @@ Then add "Casque Sony" to the panel. You need Rust, BlueZ and Plasma 6. The inte
 
 Written for a WH-1000XM6. Other models that speak the same protocol may work, I have not tried them. `cargo test` runs 7 tests against fake headphones.
 
-"Plus de réglages…" opens the web page of [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) by mos9527, which covers many more settings.
+"Plus de réglages…" opens the web page of [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) by mos9527, which covers many more settings. It cannot connect while `casque-sony` holds the link: stop it first (`systemctl --user stop casque-sony`).
 
 Not affiliated with Sony.

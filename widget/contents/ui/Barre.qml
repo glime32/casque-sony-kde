@@ -5,9 +5,7 @@ import org.kde.kirigami as Kirigami
 MouseArea {
     id: barre
     property var w
-    readonly property int base: Math.min(height, Kirigami.Units.iconSizes.medium)
-    readonly property int px: Math.max(10, Math.round(base * 0.6))
-    readonly property color couleur: w.batterie >= 0 && w.batterie < 20 ? "#ff3b5c" : "#EDEDED"
+    readonly property bool coupe: w.mode === "aucun"
     readonly property string sigle: ({ nc: "NC", ambiant: "AMB", aucun: "OFF" })[w.mode] || ""
 
     readonly property int large: w.relie ? ligne.implicitWidth : 0
@@ -22,43 +20,46 @@ MouseArea {
         id: ligne
         anchors.centerIn: parent
         visible: barre.w.relie
-        spacing: Math.round(Kirigami.Units.smallSpacing / 2)
+        spacing: 1
         opacity: barre.w.porte === false ? 0.55 : 1
 
         Casque {
-            Layout.preferredWidth: Math.round(barre.base * 0.9)
+            Layout.preferredWidth: 17
             Layout.preferredHeight: Layout.preferredWidth
         }
         Text {
             visible: barre.w.batterie >= 0
-            text: barre.w.batterie + " %"
-            color: barre.couleur
+            text: barre.w.batterie + "%"
+            color: barre.w.batterie < 20 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.highlightColor
             font.family: Kirigami.Theme.defaultFont.family
-            font.pixelSize: barre.px
+            font.pixelSize: 13
             font.weight: Font.DemiBold
             font.features: ({ "tnum": 1 })
         }
         Rectangle {
             visible: barre.sigle !== ""
-            Layout.leftMargin: Kirigami.Units.smallSpacing
-            implicitWidth: sigle.implicitWidth + Kirigami.Units.smallSpacing * 2
-            implicitHeight: sigle.implicitHeight + 2
+            Layout.leftMargin: 3
+            implicitWidth: Math.ceil(encre.tightBoundingRect.width) + 7
+            implicitHeight: 12
             radius: height / 2
-            border.color: "#EDEDED"
-            border.width: barre.w.mode === "aucun" ? 1 : 0
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0; color: barre.w.mode === "aucun" ? "transparent" : "#EDEDED" }
-                GradientStop { position: 1; color: barre.w.mode === "aucun" ? "transparent" : "#EDEDED" }
-            }
+            color: barre.coupe ? "transparent" : Kirigami.Theme.highlightColor
+            border.color: Kirigami.Theme.highlightColor
+            border.width: barre.coupe ? 1 : 0
             Text {
                 id: sigle
-                anchors.centerIn: parent
+                // centré sur l'encre des lettres, pas sur la ligne de texte
+                x: (parent.width - encre.tightBoundingRect.width) / 2 - encre.tightBoundingRect.x
+                y: (parent.height - encre.tightBoundingRect.height) / 2 - encre.tightBoundingRect.y - baselineOffset
                 text: barre.sigle
-                color: barre.w.mode === "aucun" ? "#EDEDED" : "#0B0B0C"
+                color: barre.coupe ? Kirigami.Theme.highlightColor : Kirigami.Theme.backgroundColor
                 font.family: Kirigami.Theme.defaultFont.family
-                font.pixelSize: Math.round(barre.px * 0.62)
+                font.pixelSize: 9
                 font.weight: Font.Bold
+            }
+            TextMetrics {
+                id: encre
+                font: sigle.font
+                text: sigle.text
             }
         }
     }
