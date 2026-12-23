@@ -1,0 +1,18 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "glime"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Casque Sony dans la barre : batterie, codec, porté ou non, mode du bruit",
+        "Icon": "audio-headphones",
+        "Id": "org.glime.casque",
+        "License": "MIT",
+        "Name": "Casque Sony",
+        "Version": "1.4"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
