@@ -1,132 +1,78 @@
-// Casque Sony : `casque-sony attendre` rend la main dès que l état change ; relecture de secours toutes les 30 s (2 s fenêtre ouverte).
-// Ouvrir la carte lance `casque-sony carte`, qui reprend le lien au téléphone s'il le tient.
-import QtCore
+// Coquille des widgets maison. Le vrai widget est dans Widget.qml ; un signal D-Bus peut lui en faire charger une
+// autre version sans relancer la barre. Ce fichier, les deux Cadre et Guet.qml ne changent qu'avec une relance.
 import QtQuick
-import QtQuick.Layouts
 import org.kde.plasma.plasmoid
-import org.kde.plasma.core as PlasmaCore
-import org.kde.plasma.plasma5support as P5Support
-import org.kde.kirigami as Kirigami
 
 PlasmoidItem {
-    id: root
+    id: mince
 
-    readonly property string outil: StandardPaths.writableLocation(StandardPaths.HomeLocation).toString().replace(/^file:\/\//, "") + "/.local/bin/casque-sony"
-    readonly property string pageReglages: "https://mos9527.com/SonyHeadphonesClient/"
-    property bool relie: false
-    property bool lienIci: false
-    property var porte: null
-    property string mode: ""
-    property int batterie: -1
-    property string codec: ""
-    property real khz: 0
-    property var arret: null
-    // phrase à la place du codec quand le lien n'est pas au PC
-    property string message: ""
-    // réglage touché, pas encore confirmé par le casque
-    property string attente: ""
+    property Item contenu: null
+    // reste d'une version à la suivante : voir « garder » dans Contenu.qml
+    readonly property var memoire: ({})
+    // faux : pas de dessin à lui dans la barre, Plasma y met l'icône du widget
+    readonly property bool dessineBarre: true
 
-    Plasmoid.icon: "audio-headphones"
-    Plasmoid.status: relie ? PlasmaCore.Types.ActiveStatus : PlasmaCore.Types.HiddenStatus
-    toolTipMainText: "Casque Sony"
-    toolTipSubText: !relie ? "Pas connecté" : [batterie >= 0 ? batterie + " %" : "", message.replace("\n", " ") || codec].filter(Boolean).join(" · ")
-    toolTipTextFormat: Text.PlainText
-
-    P5Support.DataSource {
-        id: commande
-        engine: "executable"
-        connectedSources: []
-        onNewData: (source, data) => {
-            disconnectSource(source);
-            if (source.includes(" mode ")) {
-                // relecture à part : un « etat » lancé avant l'appui peut encore arriver avec l'ancien réglage
-                commande.connectSource(source.replace(" mode ", " etat # "));
-            } else if (source.startsWith(root.outil)) {
-                if (root.attente && source.endsWith(" etat # " + root.attente))
-                    root.attente = "";
-                root.lu(data["stdout"] || "");
-            }
-            if (source.endsWith(" attendre"))
-                guetter.restart();
-        }
+    function charger(adresse, fini) {
+        const c = Qt.createComponent(adresse, contenu ? Component.Asynchronous : Component.PreferSynchronous, mince);
+        if (c.status === Component.Loading)
+            c.statusChanged.connect(() => remplacer(c, fini));
+        else
+            remplacer(c, fini);
     }
 
-    function lu(texte) {
-        let e;
-        try {
-            e = JSON.parse(texte);
-        } catch (err) {
+    function remplacer(c, fini) {
+        if (c.status === Component.Loading)
             return;
+        const neuf = c.status === Component.Ready ? c.createObject(mince, { expanded: mince.expanded }) : null;
+        const erreur = neuf ? "" : c.errorString() || "création impossible";
+        if (neuf) {
+            const vieux = contenu;
+            contenu = neuf;
+            if (vieux)
+                vieux.destroy();
         }
-        // le casque n'a pas encore confirmé : ne pas revenir une seconde à l'ancien réglage
-        if (attente)
-            return;
-        relie = e.relie === true || e.batterie !== null;
-        lienIci = e.relie === true;
-        porte = e.porte;
-        mode = e.mode || "";
-        batterie = e.batterie === null ? -1 : e.batterie;
-        message = e.message || "";
-        codec = message ? "" : e.codec || "";
-        khz = e.khz || 0;
-        arret = e.arret === undefined ? null : e.arret;
+        c.destroy();
+        fini(erreur);
     }
 
-    function lire() {
-        commande.connectSource(outil + " etat");
+    compactRepresentation: dessineBarre ? barre : null
+    fullRepresentation: Cadre { vue: mince.contenu ? mince.contenu.fullRepresentation : null }
+    preferredRepresentation: {
+        const voulue = contenu ? contenu.preferredRepresentation : null;
+        if (!voulue)
+            return null;
+        return voulue === contenu.fullRepresentation ? fullRepresentation : compactRepresentation;
+    }
+    Component {
+        id: barre
+        Cadre { vue: mince.contenu ? mince.contenu.compactRepresentation : null }
     }
 
-    function reprendre() {
-        if (!lienIci)
-            message = "Je reprends le casque…";
-        commande.connectSource(outil + " carte");
+    toolTipMainText: contenu ? contenu.toolTipMainText : ""
+    toolTipSubText: contenu ? contenu.toolTipSubText : ""
+    toolTipTextFormat: contenu ? contenu.toolTipTextFormat : Text.PlainText
+    toolTipItem: contenu ? contenu.toolTipItem : null
+    switchWidth: contenu ? contenu.switchWidth : -1
+    switchHeight: contenu ? contenu.switchHeight : -1
+    hideOnWindowDeactivate: contenu ? contenu.hideOnWindowDeactivate : true
+
+    onExpandedChanged: ouvert => {
+        if (contenu)
+            contenu.expanded = ouvert;
+    }
+    Connections {
+        target: mince.contenu
+        function onExpandedChanged() { mince.expanded = mince.contenu.expanded; }
     }
 
-    function envoyer(reglage) {
-        attente = reglage;
-        if (!lienIci)
-            message = "Je reprends le casque…";
-        commande.connectSource(outil + " mode " + reglage);
+    // à part : si ce module de Plasma disparaît un jour, le widget marche encore
+    Loader {
+        source: "Guet.qml"
+        onLoaded: item.mince = mince
     }
 
-    function choisir(m) {
-        mode = m;
-        envoyer(m);
-    }
-
-    function arretAuto(oui) {
-        arret = oui;
-        envoyer(oui ? "arret-oui" : "arret-non");
-    }
-
-    function reglages() {
-        root.expanded = false;
-        commande.connectSource("setsid -f helium-browser --app=" + pageReglages);
-    }
-
-    Timer {
-        interval: root.expanded ? 2000 : 30000
-        running: true
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.lire()
-    }
-
-    Timer {
-        id: guetter
-        interval: 300
-        running: true
-        onTriggered: commande.connectSource(root.outil + " attendre")
-    }
-
-    onExpandedChanged: if (expanded) reprendre()
-
-    compactRepresentation: Barre {
-        w: root
-        onClicked: root.expanded = !root.expanded
-    }
-
-    fullRepresentation: Fenetre {
-        w: root
-    }
+    Component.onCompleted: charger(Qt.resolvedUrl("Widget.qml"), erreur => {
+        if (erreur)
+            console.warn(Plasmoid.pluginName, erreur);
+    })
 }

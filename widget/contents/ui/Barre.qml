@@ -8,7 +8,9 @@ MouseArea {
     readonly property bool coupe: w.mode === "aucun"
     readonly property string sigle: ({ nc: "NC", ambiant: "AMB", aucun: "OFF" })[w.mode] || ""
 
-    readonly property int large: w.relie ? ligne.implicitWidth : 0
+    // barre agrandie écran replié (tablette-gestes)
+    readonly property real loupe: height >= 32 && Kirigami.Settings.tabletMode ? 1.4 : 1
+    readonly property int large: w.relie ? Math.ceil(ligne.implicitWidth * loupe) : 0
     visible: w.relie
     Layout.minimumWidth: large
     Layout.preferredWidth: large
@@ -19,6 +21,7 @@ MouseArea {
     RowLayout {
         id: ligne
         anchors.centerIn: parent
+        scale: barre.loupe
         visible: barre.w.relie
         spacing: 1
         opacity: barre.w.porte === false ? 0.55 : 1

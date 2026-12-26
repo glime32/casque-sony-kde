@@ -5,7 +5,11 @@ Sony headphones on Linux: music pauses when you take them off, and a Plasma widg
 <p align="center"><img src="docs/carte.png" width="440" alt="The widget: codec, battery, noise cancelling, ambient or off, automatic power off"><br><img src="docs/barre.png" width="160" alt="In the panel: battery and noise mode"></p>
 
 - Take the headphones off: every player pauses. Put them back on: the ones it paused start again.
-- Noise cancelling, ambient sound or nothing, battery, codec, automatic power off 15 minutes after you take them off.
+- Noise cancelling, ambient sound or nothing, battery and codec in the widget.
+- The headphones turn off 1 hour after you take them off. They only know "15 min" or "never", so the computer does the counting.
+- Sound level in dB and share of the listening dose advised by the WHO, with a notification when you reach it.
+- Three equaliser profiles: music, anime, voice.
+- A separate app, "Casque", for the rest: full equaliser, ambient level, volume, connected devices.
 - `casque-sony etat` prints everything as one JSON line, `casque-sony mode nc|ambiant|aucun` changes the mode.
 
 The program speaks Sony's own "MDR" protocol over Bluetooth RFCOMM, opened by BlueZ. The headphones do not announce that they are taken off: they only write it in an internal log, which the program reads again after each change.
@@ -21,10 +25,12 @@ sh installer.sh              # program and user service, --retirer to remove
 cp -r widget ~/.local/share/plasma/plasmoids/org.glime.casque
 ```
 
-Then add "Casque Sony" to the panel. You need Rust, BlueZ and Plasma 6. The interface is in French.
+Then add "Casque Sony" to the panel. You need Rust, BlueZ and Plasma 6. The interface is in French. The pictures above show version 1.6 of the widget.
 
-Written for a WH-1000XM6. Other models that speak the same protocol may work, I have not tried them. `cargo test` runs 7 tests against fake headphones.
+The app is optional: `sh appli/installer.sh`. It also needs g++, Qt 6 (declarative, svg, shadertools) and pulseaudio-qt. "Plus de réglages…" opens it.
 
-"Plus de réglages…" opens the web page of [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) by mos9527, which covers many more settings. It cannot connect while `casque-sony` holds the link: stop it first (`systemctl --user stop casque-sony`).
+Written for a WH-1000XM6. Other models that speak the same protocol may work, I have not tried them. `cargo test` runs 47 tests against fake headphones.
+
+The protocol frames come from two MIT projects: [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) by mos9527 and [sony-device-center](https://github.com/marconvcm/sony-device-center) by marconvcm.
 
 Not affiliated with Sony.

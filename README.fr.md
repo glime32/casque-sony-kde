@@ -5,7 +5,11 @@ Un casque Sony sous Linux : la musique se met en pause quand on l'enlève, et un
 <p align="center"><img src="docs/carte.png" width="440" alt="Le widget : codec, batterie, réduction de bruit, ambiant ou rien, arrêt automatique"><br><img src="docs/barre.png" width="160" alt="Dans la barre : batterie et mode du bruit"></p>
 
 - Casque retiré : tous les lecteurs se mettent en pause. Casque remis : ceux qu'il a arrêtés repartent.
-- Réduction de bruit, son ambiant ou rien, batterie, codec, arrêt automatique 15 min après l'avoir enlevé.
+- Réduction de bruit, son ambiant ou rien, batterie et codec dans le widget.
+- Le casque s'éteint 1 heure après avoir été enlevé. Il ne connaît que « 15 min » ou « jamais » : c'est le PC qui compte.
+- Niveau sonore en dB et part de la dose d'écoute conseillée par l'OMS, avec une notification quand elle est atteinte.
+- Trois profils d'égaliseur : Musique, Anime, Voix.
+- Une appli à part, « Casque », pour le reste : égaliseur complet, niveau ambiant, volume, appareils reliés.
 - `casque-sony etat` donne tout en une ligne JSON, `casque-sony mode nc|ambiant|aucun` change le mode.
 
 Le programme parle le protocole « MDR » de Sony en Bluetooth RFCOMM, ouvert par BlueZ. Le casque n'annonce pas qu'on l'enlève : il le note seulement dans un journal interne, que le programme relit à chaque changement.
@@ -21,10 +25,12 @@ sh installer.sh              # programme et service utilisateur, --retirer pour 
 cp -r widget ~/.local/share/plasma/plasmoids/org.glime.casque
 ```
 
-Ajouter ensuite « Casque Sony » à la barre. Il faut Rust, BlueZ et Plasma 6.
+Ajouter ensuite « Casque Sony » à la barre. Il faut Rust, BlueZ et Plasma 6. Les images plus haut montrent la version 1.6 du widget.
 
-Écrit pour un WH-1000XM6. D'autres modèles qui parlent le même protocole marchent peut-être, je ne les ai pas essayés. `cargo test` lance 7 essais contre un faux casque.
+L'appli est facultative : `sh appli/installer.sh`. Elle demande en plus g++, Qt 6 (declarative, svg, shadertools) et pulseaudio-qt. C'est elle qu'ouvre « Plus de réglages… ».
 
-« Plus de réglages… » ouvre la page web de [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient), de mos9527, qui couvre bien plus de réglages. Elle ne peut pas se connecter tant que `casque-sony` tient le lien : l'arrêter avant (`systemctl --user stop casque-sony`).
+Écrit pour un WH-1000XM6. D'autres modèles qui parlent le même protocole marchent peut-être, je ne les ai pas essayés. `cargo test` lance 47 essais contre un faux casque.
+
+Les trames du protocole viennent de deux projets sous licence MIT : [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) de mos9527 et [sony-device-center](https://github.com/marconvcm/sony-device-center) de marconvcm.
 
 Sans lien avec Sony.

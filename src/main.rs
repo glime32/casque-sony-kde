@@ -1,15 +1,21 @@
 //! Lien avec le casque Sony (WH-1000XM…) par son protocole « MDR » sur RFCOMM, ouvert par BlueZ (Profile1).
 //!
 //! `casque-sony`              démon : relie le casque dès qu'il se connecte, suit le mode du bruit et le capteur
-//!                            de port, met en pause les lecteurs quand le casque est retiré et les relance au remis.
+//!                            de port, met en pause les lecteurs quand le casque est retiré et relance le dernier quand
+//!                            il est remis ou rallumé, avant 20 min (lecteurs.rs) ; l'éteint 1 h après (arret.rs).
 //! `casque-sony etat`         une ligne JSON pour le widget : relié, porté, mode, batterie, codec, fréquence,
 //!                            ou la phrase à afficher quand un autre appareil tient le lien.
 //! `casque-sony carte`        pareil, après avoir repris le lien : la carte du widget vient de s'ouvrir.
-//! `casque-sony mode nc|ambiant|aucun`
+//! `casque-sony mode nc|ambiant|aucun|arret-oui|arret-non|eq-musique|eq-anime|eq-voix`
+//! `casque-sony mode suivi-oui|suivi-non|revision-oui|revision-non`, `casque-sony seance debut|fin` : voir auto.rs.
+//! `casque-sony rendre`       le casque retrouve ses 15 min : avant de le couper du PC exprès.
+//!
+//! L'appli « Casque » parle au même démon par le socket « ordre » : voir reglages.rs.
 //!
 //! Le casque ne garde qu'un lien : le dernier appareil qui l'ouvre le prend. Le PC ne le reprend que si on ouvre la
 //! carte, si on touche un réglage ou si un lecteur se met à jouer, jamais de lui-même : pas de bagarre avec le téléphone.
-//! Rien ne tourne entre deux événements : le démon dort sur le bus et sur la lecture du lien.
+//! Seule exception : BlueZ occupé. Il redemande alors après 5 s, 10 s, 20 s… et débloque BlueZ s'il le reste 45 s.
+//! Entre deux événements, le démon dort ; casque relié et porté, il lit le niveau sonore une fois par minute (oreille.rs).
 
 use dbus::arg::{OwnedFd, PropMap, RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
@@ -27,7 +33,12 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod arret;
+mod auto;
 mod journal;
+mod lecteurs;
+mod oreille;
+mod reglages;
 
 const MDR: &str = "956c7b26-d49a-4ba8-b03f-b17d393cb6e2";
 const PROFIL: &str = "/fr/glime/casque";
@@ -39,6 +50,13 @@ const PATIENCE: Duration = Duration::from_millis(800);
 
 fn dossier() -> PathBuf {
     let d = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("casque-sony");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Ce qui survit à un redémarrage : la dose d'écoute, l'égaliseur d'avant un profil.
+fn garde() -> PathBuf {
+    let d = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/casque-sony");
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -71,21 +89,33 @@ struct Etat {
     mode: Option<&'static str>,
     reglage: Vec<u8>,
     porte: Option<bool>,
-    en_pause: Vec<String>,
-    // arrêt auto 15 min après le retrait (T1 27 05 10 00) ou jamais (11 00)
+    // arrêt auto du casque : 15 min après le retrait (T1 27 05 10 00) ou jamais (11 00) ; vrai aussi quand le PC compte
     arret: Option<bool>,
+    // niveau sonore : le genre à demander, le dernier relevé, les doses en % (oreille.rs)
+    genre: Option<u8>,
+    db: Option<u8>,
+    dose_jour: u32,
+    dose_semaine: u32,
+    auto: auto::Choix,
+    plus: reglages::Plus,
 }
 
 impl Etat {
     fn ecrire(&self, dossier: &Path) {
         let opt = |o: Option<bool>| o.map(|p| p.to_string()).unwrap_or("null".into());
         let s = format!(
-            "{{\"relie\":{},\"lien\":\"{}\",\"mode\":{},\"porte\":{},\"arret\":{}}}\n",
+            "{{\"relie\":{},\"lien\":\"{}\",\"mode\":{},\"porte\":{},\"arret\":{},\"suivi\":{},\"revision\":{},\"db\":{},\"dose_jour\":{},\"dose_semaine\":{}{}}}\n",
             self.lien == Prise::Ici,
             self.lien.nom(),
             self.mode.map(|m| format!("\"{m}\"")).unwrap_or("null".into()),
             opt(self.porte),
-            opt(self.arret)
+            opt(self.arret),
+            self.auto.suivi,
+            self.auto.revision,
+            self.db.map_or("null".into(), |d| d.to_string()),
+            self.dose_jour,
+            self.dose_semaine,
+            self.plus.json(&self.reglage)
         );
         let f = dossier.join("etat");
         // « attendre » guette la date du fichier : ne pas le réveiller pour rien
@@ -180,6 +210,11 @@ impl Lien {
         self.arrivee.notify_all();
     }
 
+    /// Attend ; vrai dès que le lien se ferme.
+    fn fini_avant(&self, duree: Duration) -> bool {
+        !self.arrivee.wait_timeout_while(self.recu.lock().unwrap(), duree, |r| !r.fini).unwrap().1.timed_out()
+    }
+
     fn fermer(&self) {
         unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
         self.noter(|r| r.fini = true);
@@ -210,60 +245,58 @@ fn lire_trame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
     Ok(t)
 }
 
-fn lecteurs(session: &Connection) -> Vec<String> {
-    let p = session.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(2));
-    p.method_call::<(Vec<String>,), _, _, _>("org.freedesktop.DBus", "ListNames", ())
-        .map(|(n,)| n.into_iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")).collect())
-        .unwrap_or_default()
-}
-
-fn retire(session: &Connection) -> Vec<String> {
-    let mut faits = Vec::new();
-    for nom in lecteurs(session) {
-        let p = session.with_proxy(nom.as_str(), "/org/mpris/MediaPlayer2", Duration::from_secs(2));
-        if p.get::<String>(PLAYER, "PlaybackStatus").map(|s| s == "Playing").unwrap_or(false)
-            && p.method_call::<(), _, _, _>(PLAYER, "Pause", ()).is_ok()
-        {
-            journal::noter("pause", &[("lecteur", nom.as_str().into()), ("cause", "casque retiré".into())]);
-            faits.push(nom);
-        }
-    }
-    faits
-}
-
-fn remis(session: &Connection, noms: &[String]) {
-    for nom in noms {
-        let p = session.with_proxy(nom.as_str(), "/org/mpris/MediaPlayer2", Duration::from_secs(2));
-        if p.get::<String>(PLAYER, "PlaybackStatus").map(|s| s == "Paused").unwrap_or(false) {
-            let ok = p.method_call::<(), _, _, _>(PLAYER, "Play", ()).is_ok();
-            journal::noter("lecture", &[("lecteur", nom.as_str().into()), ("cause", "casque remis".into()), ("ok", ok.into())]);
-        } else {
-            journal::noter("pas_de_lecture", &[("lecteur", nom.as_str().into()), ("cause", "il n'est plus en pause".into())]);
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Appel {
+    Fait,
+    Refuse,
+    /// BlueZ n'a pas fini un appel d'avant : insister tout de suite ne sert à rien.
+    Occupe,
 }
 
 /// Ce qu'on demande à BlueZ ; un faux le remplace dans les essais.
 trait Bluetooth: Send + Sync {
     fn present(&self) -> bool;
-    fn ouvrir(&self) -> bool;
+    fn ouvrir(&self) -> Appel;
+    /// Efface de BlueZ un appel resté en l'air, qui bloquerait jusqu'au « Connecter » du bureau.
+    fn degager(&self);
+    /// Fait venir le casque, Bluetooth du PC allumé au besoin.
+    fn appeler(&self, cause: &str) -> Result<(), &'static str>;
     fn session(&self) -> Option<Connection>;
+    /// Le son du PC sort dans le casque.
+    fn son_pret(&self) -> bool;
+    /// Tant que ce fichier est ouvert, le PC attend un peu avant de se mettre en veille.
+    fn retenir_veille(&self) -> Option<File>;
 }
 
 struct Casque {
     dossier: PathBuf,
+    garde: PathBuf,
     etat: Mutex<Etat>,
     lien: Mutex<Option<Arc<Lien>>>,
     ouvert: Condvar,
     reprise: Mutex<()>,
+    // BlueZ occupé au dernier essai : « insister » redemande le lien
+    occupe: Mutex<bool>,
+    occupe_change: Condvar,
     // dernier coup d'œil du widget, et si son ouverture a déjà servi à reprendre le lien
     vue: Mutex<(Option<Instant>, bool)>,
+    suivi: Mutex<lecteurs::Suivi>,
+    oreille: Mutex<oreille::Oreille>,
+    auto: Mutex<auto::Auto>,
+    compte: Mutex<arret::Compte>,
+    compte_change: Condvar,
+    arret_seul: Mutex<()>,
+    arret_apres: Duration,
     bluetooth: Box<dyn Bluetooth>,
 }
 
 impl Casque {
-    fn new(dossier: PathBuf, bluetooth: Box<dyn Bluetooth>) -> Self {
-        Casque { dossier, etat: Mutex::default(), lien: Mutex::default(), ouvert: Condvar::new(), reprise: Mutex::default(), vue: Mutex::default(), bluetooth }
+    fn new(dossier: PathBuf, garde: PathBuf, bluetooth: Box<dyn Bluetooth>) -> Self {
+        let oreille = Mutex::new(oreille::Oreille::ouvrir(&garde.join("ecoute")));
+        let compte = Mutex::new(arret::Compte::ouvrir(&garde));
+        let etat = Mutex::new(Etat { auto: auto::Choix::ouvrir(&garde), ..Default::default() });
+        let auto = Mutex::new(auto::Auto::ouvrir(&garde));
+        Casque { dossier, garde, oreille, auto, compte, compte_change: Condvar::new(), arret_seul: Mutex::default(), arret_apres: arret::delai(), etat, lien: Mutex::default(), ouvert: Condvar::new(), reprise: Mutex::default(), occupe: Mutex::default(), occupe_change: Condvar::new(), vue: Mutex::default(), suivi: Mutex::default(), bluetooth }
     }
 
     fn actif(&self) -> Option<Arc<Lien>> {
@@ -278,7 +311,7 @@ impl Casque {
         if prise == Prise::Ici {
             e.lien = prise;
         } else {
-            *e = Etat { lien: prise, ..Default::default() };
+            *e = Etat { lien: prise, auto: e.auto, ..Default::default() };
         }
         e.ecrire(&self.dossier);
     }
@@ -297,9 +330,34 @@ impl Casque {
     /// Un lien qui répond : celui qu'on a s'il est vivant, sinon un neuf, que le casque enlève à l'autre appareil.
     fn assurer(&self) -> Result<Arc<Lien>, &'static str> {
         let _seul = self.reprise.lock().unwrap();
+        let mut occupe = false;
+        let r = self.assurer_seul(&mut occupe);
+        *self.occupe.lock().unwrap() = occupe;
+        self.occupe_change.notify_all();
+        r
+    }
+
+    /// Tant que BlueZ est occupé et le casque là, redemande le lien : après 5 s, puis de moins en moins souvent.
+    /// Un lien pris par le téléphone n'est jamais redemandé ici.
+    fn insister(&self) {
+        loop {
+            drop(self.occupe_change.wait_while(self.occupe.lock().unwrap(), |o| !*o).unwrap());
+            let mut pause = Duration::from_secs(5);
+            while self.occupe_change.wait_timeout_while(self.occupe.lock().unwrap(), pause, |o| *o).unwrap().1.timed_out() {
+                let _ = self.assurer();
+                pause = (pause * 2).min(Duration::from_secs(600));
+            }
+        }
+    }
+
+    fn assurer_seul(&self, occupe: &mut bool) -> Result<Arc<Lien>, &'static str> {
         if let Some(l) = self.actif() {
-            let bruit = self.etat.lock().unwrap().reglage.get(1).copied().unwrap_or(0x19);
-            if l.demander(T1, &[0x66, bruit], &[0x67], PATIENCE).is_some() {
+            let (connu, bruit) = {
+                let e = self.etat.lock().unwrap();
+                (e.lien == Prise::Ici, e.reglage.get(1).copied().unwrap_or(0x19))
+            };
+            // arrivé après la fin de l'attente, ce lien n'a encore rien dit
+            if if connu { l.demander(T1, &[0x66, bruit], &[0x67], PATIENCE).is_some() } else { self.decouvrir(&l) } {
                 self.poser(Prise::Ici);
                 return Ok(l);
             }
@@ -312,15 +370,23 @@ impl Casque {
         }
         self.poser(Prise::EnCours);
         let depart = Instant::now();
-        for essai in 0..3 {
+        let mut essais = 0;
+        while essais < 3 && !*occupe {
+            let essai = essais;
+            essais += 1;
             if essai > 0 {
                 std::thread::sleep(Duration::from_millis(400));
             }
-            if !self.bluetooth.ouvrir() {
+            let appel = self.bluetooth.ouvrir();
+            if appel == Appel::Refuse {
                 continue;
             }
-            let attente = self.ouvert.wait_timeout_while(self.lien.lock().unwrap(), Duration::from_secs(3), |l| l.is_none());
+            // occupé : l'appel d'avant peut encore aboutir
+            *occupe = appel == Appel::Occupe;
+            let patience = Duration::from_secs(if *occupe { 1 } else { 3 });
+            let attente = self.ouvert.wait_timeout_while(self.lien.lock().unwrap(), patience, |l| l.is_none());
             let Some(l) = attente.unwrap().0.clone() else { continue };
+            *occupe = false;
             if self.decouvrir(&l) {
                 self.poser(Prise::Ici);
                 journal::noter("reprise", &[("essais", (essai + 1).into()), ("ms", (depart.elapsed().as_millis() as u64).into())]);
@@ -331,7 +397,7 @@ impl Casque {
             self.lacher(&l);
         }
         self.poser(Prise::Muette);
-        journal::erreur("reprise_ratee", &[("essais", 3.into()), ("ms", (depart.elapsed().as_millis() as u64).into())]);
+        journal::erreur("reprise_ratee", &[("essais", essais.into()), ("occupe", (*occupe).into()), ("ms", (depart.elapsed().as_millis() as u64).into())]);
         Err("le casque ne répond pas")
     }
 
@@ -355,7 +421,7 @@ impl Casque {
         if e.lien == Prise::Ici && self.actif().is_none() {
             let suite = if present { Prise::Ailleurs } else { Prise::Absente };
             journal::noter("lien", &[("avant", "ici".into()), ("apres", suite.nom().into()), ("cause", "fermé sans nous".into())]);
-            *e = Etat { lien: suite, ..Default::default() };
+            *e = Etat { lien: suite, auto: e.auto, ..Default::default() };
             e.ecrire(&self.dossier);
         }
     }
@@ -364,7 +430,10 @@ impl Casque {
         if let Some(l) = self.actif() {
             self.lacher(&l);
         }
+        self.arret_parti();
         self.poser(Prise::Absente);
+        self.bluetooth.degager();
+        self.suivi.lock().unwrap().place = lecteurs::Place::Absent;
     }
 
     /// Vrai une seule fois par ouverture de la carte : ouverte, le widget relit toutes les 2 s ; fermée, toutes les 30 s.
@@ -405,24 +474,24 @@ impl Casque {
         Err("le casque n'a pas changé de mode")
     }
 
-    fn arret_auto(&self, oui: bool) -> Result<(), &'static str> {
-        let l = self.assurer()?;
-        l.demander(T1, &[0x28, 0x05, if oui { 0x10 } else { 0x11 }, 0x00], &[0x29, 0x05], PATIENCE);
-        l.demander(T1, &[0x26, 0x05], &[0x27, 0x05], PATIENCE);
-        if self.etat.lock().unwrap().arret == Some(oui) { Ok(()) } else { Err("le casque n'a pas changé l'arrêt auto") }
-    }
-
-    fn lu(&self, lien: &Arc<Lien>, t: &[u8], session: Option<&Connection>) {
+    fn lu(self: &Arc<Self>, lien: &Arc<Lien>, t: &[u8], session: Option<&Connection>) {
         let (ty, c) = (t[0], &t[6..]);
         // Le XM6 n'envoie pas l'état porté de lui-même, seulement « unitRemove » ou « unitWear » dans son journal.
         if ty == T1 && c.first() == Some(&0xc9) {
             let texte: String = c.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { ' ' }).collect();
             journal::noter("casque_dit", &[("texte", texte.split_whitespace().collect::<Vec<_>>().join(" ").into())]);
             if texte.contains("unitRemove") || texte.contains("unitWear") {
+                self.suivi.lock().unwrap().annonce = Some(Instant::now());
                 let l = lien.clone();
                 std::thread::spawn(move || l.demander(T2, &[0xf2, 0x00], &[0xf3], PATIENCE));
             }
+            // remis avant que « retiré » soit parti : la réponse qui vient doit compter comme un retour
+            if texte.contains("unitWear") {
+                self.etat.lock().unwrap().porte = Some(false);
+                self.suivi.lock().unwrap().place = lecteurs::Place::Retire;
+            }
         }
+        let mut change = None;
         let mut e = self.etat.lock().unwrap();
         if ty == T1 && c.len() >= 7 && matches!(c[0], 0x67 | 0x69) && matches!(c[1], 0x15..=0x19) {
             let mode = if c[3] == 0 { "aucun" } else if c[4] == 1 { "ambiant" } else { "nc" };
@@ -434,9 +503,11 @@ impl Casque {
         } else if ty == T1 && c.len() >= 4 && matches!(c[0], 0x27 | 0x29) && c[1] == 0x05 {
             e.arret = match c[2] {
                 0x10 => Some(true),
-                0x11 => Some(false),
+                0x11 => Some(self.compte.lock().unwrap().tenu),
                 _ => None,
             };
+        } else if ty == T2 && c.len() >= 3 && c[0] == 0x5b {
+            e.db = Some(c[2]).filter(|d| (20..=130).contains(d));
         } else if ty == T2 && c.len() >= 3 && matches!(c[0], 0xf3 | 0xf5) && c[1] == 0x00 {
             let porte = match c[2] {
                 0x00 => Some(true),
@@ -448,20 +519,16 @@ impl Casque {
                 let dire = |p: Option<bool>| p.map_or("?", |p| if p { "porté" } else { "retiré" });
                 journal::noter("porte", &[("avant", dire(avant).into()), ("apres", dire(porte).into()), ("code", c[2].into())]);
             }
-            if let Some(s) = session {
-                match (avant, porte) {
-                    (Some(true), Some(false)) => e.en_pause = retire(s),
-                    (Some(false), Some(true)) => {
-                        let noms = std::mem::take(&mut e.en_pause);
-                        remis(s, &noms);
-                    }
-                    _ => {}
-                }
-            }
-        } else {
+            change = porte.map(|p| (avant, p));
+        } else if !e.plus.lire(ty, c) {
             return;
         }
         e.ecrire(&self.dossier);
+        drop(e);
+        if let Some((avant, porte)) = change {
+            self.porte(lien, session, avant, porte);
+            if porte { self.arret_remis() } else { self.compter_arret(lien) }
+        }
     }
 }
 
@@ -469,6 +536,10 @@ fn suivre(casque: Arc<Casque>, f: File) {
     let lien = Arc::new(Lien::new(f.try_clone().expect("dup")));
     *casque.lien.lock().unwrap() = Some(lien.clone());
     casque.ouvert.notify_all();
+    let (c, l) = (casque.clone(), lien.clone());
+    std::thread::spawn(move || c.mesurer(&l));
+    let (c, l) = (casque.clone(), lien.clone());
+    std::thread::spawn(move || c.veiller(&l));
     let session = casque.bluetooth.session();
     let trace = std::env::var_os("CASQUE_TRACE").is_some();
     let mut r = BufReader::new(f);
@@ -509,31 +580,136 @@ fn suivre(casque: Arc<Casque>, f: File) {
     }
 }
 
-struct Bluez;
+struct Bluez {
+    // un octet au fil du profil le réinscrit, un octet en retour dit que c'est fait
+    profil: Mutex<UnixStream>,
+    occupe_depuis: Mutex<Option<Instant>>,
+    coince_apres: Duration,
+}
+
+impl Bluez {
+    /// BlueZ abandonne un appel au bout de 40 s au plus : occupé depuis plus longtemps, il est coincé.
+    /// CASQUE_COINCE_S raccourcit l'attente pour les essais.
+    fn new(profil: UnixStream) -> Self {
+        let coince_apres = std::env::var("CASQUE_COINCE_S").ok().and_then(|s| s.parse().ok()).unwrap_or(45);
+        Bluez { profil: Mutex::new(profil), occupe_depuis: Mutex::default(), coince_apres: Duration::from_secs(coince_apres) }
+    }
+
+    /// BlueZ oublie tout du lien des réglages, et de lui seul : le son ne bouge pas.
+    fn reinscrire(&self) {
+        *self.occupe_depuis.lock().unwrap() = None;
+        let mut p = self.profil.lock().unwrap();
+        let ok = p.write_all(&[0]).and_then(|_| p.read_exact(&mut [0])).is_ok();
+        journal::alerte("bluez_degage", &[("ok", ok.into())]);
+    }
+
+    fn appeler_tous(&self, sys: &Connection, cause: &str) -> bool {
+        let mut venu = false;
+        for c in appaires(sys, false) {
+            let p = sys.with_proxy("org.bluez", c, Duration::from_secs(20));
+            let appel = || p.method_call::<(), _, _, _>("org.bluez.Device1", "Connect", ());
+            let r = appel().or_else(|e| {
+                if !occupe(&e) {
+                    return Err(e);
+                }
+                self.reinscrire();
+                appel()
+            });
+            match r {
+                Ok(()) => {
+                    venu = true;
+                    journal::noter("casque_appele", &[("cause", cause.into())]);
+                }
+                Err(e) => journal::alerte("casque_pas_venu", &[("cause", e.to_string().into())]),
+            }
+        }
+        venu
+    }
+}
+
+fn occupe(e: &dbus::Error) -> bool {
+    e.message() == Some("br-connection-busy")
+}
 
 impl Bluetooth for Bluez {
+    fn retenir_veille(&self) -> Option<File> {
+        let sys = Connection::new_system().ok()?;
+        let p = sys.with_proxy("org.freedesktop.login1", "/org/freedesktop/login1", Duration::from_secs(2));
+        let quoi = ("sleep:shutdown", "Casque Sony", "remettre l'arrêt auto du casque", "delay");
+        match p.method_call::<(OwnedFd,), _, _, _>("org.freedesktop.login1.Manager", "Inhibit", quoi) {
+            Ok((fd,)) => Some(unsafe { File::from_raw_fd(fd.into_fd()) }),
+            Err(e) => {
+                journal::alerte("veille_pas_retenue", &[("cause", e.to_string().into())]);
+                None
+            }
+        }
+    }
+
     fn present(&self) -> bool {
         Connection::new_system().is_ok_and(|sys| !casques(&sys).is_empty())
     }
 
-    fn ouvrir(&self) -> bool {
-        let Ok(sys) = Connection::new_system() else { return false };
-        casques(&sys).into_iter().any(|chemin| {
-            let p = sys.with_proxy("org.bluez", chemin.clone(), Duration::from_secs(8));
-            match p.method_call::<(), _, _, _>("org.bluez.Device1", "ConnectProfile", (MDR,)) {
-                Ok(()) => true,
-                Err(e) => {
-                    journal::alerte("lien_refuse", &[("cause", e.to_string().into())]);
-                    // BlueZ croit parfois l'ancien lien encore ouvert ; ceci ne touche pas au son
+    fn ouvrir(&self) -> Appel {
+        let Ok(sys) = Connection::new_system() else { return Appel::Refuse };
+        let Some(chemin) = casques(&sys).into_iter().next() else { return Appel::Refuse };
+        let p = sys.with_proxy("org.bluez", chemin, Duration::from_secs(8));
+        loop {
+            let Err(e) = p.method_call::<(), _, _, _>("org.bluez.Device1", "ConnectProfile", (MDR,)) else {
+                *self.occupe_depuis.lock().unwrap() = None;
+                return Appel::Fait;
+            };
+            journal::alerte("lien_refuse", &[("cause", e.to_string().into())]);
+            let sans_reponse = e.name() == Some("org.freedesktop.DBus.Error.NoReply");
+            if !sans_reponse && !occupe(&e) {
+                // BlueZ croit parfois l'ancien lien encore ouvert ; ceci ne touche pas au son. Seulement dans ce cas :
+                // pendant un appel en cours, DisconnectProfile le coince pour de bon (26/12)
+                if e.name().is_some_and(|n| n.ends_with(".ProfileUnavailable")) {
                     let _ = p.method_call::<(), _, _, _>("org.bluez.Device1", "DisconnectProfile", (MDR,));
-                    false
+                }
+                return Appel::Refuse;
+            }
+            let depuis = *self.occupe_depuis.lock().unwrap().get_or_insert_with(Instant::now);
+            if sans_reponse || depuis.elapsed() < self.coince_apres {
+                return Appel::Occupe;
+            }
+            self.reinscrire();
+        }
+    }
+
+    fn degager(&self) {
+        if self.occupe_depuis.lock().unwrap().is_some() {
+            self.reinscrire();
+        }
+    }
+
+    fn appeler(&self, cause: &str) -> Result<(), &'static str> {
+        let sys = Connection::new_system().map_err(|_| "pas de bus système")?;
+        let adaptateur = sys.with_proxy("org.bluez", "/org/bluez/hci0", Duration::from_secs(5));
+        let allume = || adaptateur.get::<bool>("org.bluez.Adapter1", "Powered").unwrap_or(false);
+        if !allume() {
+            let _ = Command::new("rfkill").args(["unblock", "bluetooth"]).status();
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(200));
+                if allume() || adaptateur.set("org.bluez.Adapter1", "Powered", true).is_ok() {
+                    break;
                 }
             }
-        })
+            if !allume() {
+                return Err("le Bluetooth du PC ne s'allume pas");
+            }
+        }
+        if !casques(&sys).is_empty() || self.appeler_tous(&sys, cause) { Ok(()) } else { Err("casque introuvable : allume-le, près du PC") }
     }
 
     fn session(&self) -> Option<Connection> {
         Connection::new_session().ok()
+    }
+
+    fn son_pret(&self) -> bool {
+        let Ok(sys) = Connection::new_system() else { return false };
+        let Ok(o) = Command::new("pactl").arg("get-default-sink").output() else { return false };
+        let sortie = String::from_utf8_lossy(&o.stdout);
+        casques(&sys).iter().any(|c| c.rsplit("dev_").next().is_some_and(|adresse| sortie.contains(adresse)))
     }
 }
 
@@ -561,8 +737,17 @@ fn appaires(sys: &Connection, relies_seuls: bool) -> Vec<dbus::Path<'static>> {
 
 fn relier(casque: Arc<Casque>) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
+        // le lien des réglages s'ouvre quand le casque a fini de poser le son
+        let depart = Instant::now();
+        let pret = casque.attendre_son();
+        journal::noter("casque_arrive", &[("son", pret.into()), ("ms", (depart.elapsed().as_millis() as u64).into())]);
         let _ = casque.assurer();
+        // à son branchement, le téléphone prend ce lien 5 s pour savoir qui a le casque : le reprendre une fois,
+        // seulement si le casque n'est pas encore sur la tête
+        std::thread::sleep(Duration::from_secs(8));
+        if casque.suivi.lock().unwrap().place == lecteurs::Place::Retire && casque.actif().is_none() {
+            let _ = casque.assurer();
+        }
     });
 }
 
@@ -592,11 +777,16 @@ fn ordres(casque: Arc<Casque>) {
     }
 }
 
-fn ordre(casque: &Casque, ligne: &str) -> Result<String, &'static str> {
+fn ordre(casque: &Arc<Casque>, ligne: &str) -> Result<String, &'static str> {
     match ligne {
         "vu" => {
             if casque.carte_ouverte() {
                 casque.assurer()?;
+            }
+            // carte ouverte : le niveau affiché suit le son
+            let ouverte = casque.vue.lock().unwrap().1;
+            if let Some(l) = casque.actif().filter(|_| ouverte) {
+                casque.lire_niveau(&l);
             }
         }
         "carte" => {
@@ -605,7 +795,18 @@ fn ordre(casque: &Casque, ligne: &str) -> Result<String, &'static str> {
         }
         "nc" | "ambiant" | "aucun" => casque.regler(ligne)?,
         "arret-oui" | "arret-non" => casque.arret_auto(ligne == "arret-oui")?,
+        "suivi-oui" | "suivi-non" | "revision-oui" | "revision-non" => {
+            let (quoi, v) = ligne.split_once('-').unwrap();
+            casque.choisir_auto(quoi, v == "oui")?;
+        }
+        "seance debut" | "seance fin" => casque.seance(ligne == "seance debut"),
+        "rendre" => casque.rendre_arret("coupé du PC exprès"),
         "ici" => passer_ici(&*casque.assurer()?)?,
+        "relier" => {
+            casque.bluetooth.appeler("demandé dans l'appli")?;
+            casque.assurer()?;
+        }
+        _ if casque.regler_plus(ligne)? => {}
         _ => match ligne.strip_prefix("brut ") {
             Some(brut) => return brut_envoyer(&*casque.actif().ok_or("casque pas relié")?, brut),
             None => return Err("usage : nc | ambiant | aucun | arret-oui | arret-non"),
@@ -614,11 +815,24 @@ fn ordre(casque: &Casque, ligne: &str) -> Result<String, &'static str> {
     Ok("ok\n".into())
 }
 
-/// Multipoint, bascule auto coupée (son choix CT3a du 18/12) : le son passe sur le PC (T2 3C 01 <adresse du PC>).
-fn passer_ici(l: &Lien) -> Result<(), &'static str> {
+#[cfg(test)]
+fn adresse_pc() -> Result<String, &'static str> {
+    Ok(essais::PC.into())
+}
+
+#[cfg(not(test))]
+fn adresse_pc() -> Result<String, &'static str> {
     let sys = Connection::new_system().map_err(|_| "pas de bus système")?;
     let adaptateur = sys.with_proxy("org.bluez", "/org/bluez/hci0", Duration::from_secs(2));
-    let adresse = adaptateur.get::<String>("org.bluez.Adapter1", "Address").map_err(|_| "adresse du PC illisible")?;
+    adaptateur.get::<String>("org.bluez.Adapter1", "Address").map_err(|_| "adresse du PC illisible")
+}
+
+/// Multipoint, bascule auto coupée : le son passe sur le PC (T2 3C 01 <adresse du PC>).
+fn passer_ici(l: &Lien) -> Result<(), &'static str> {
+    passer_a(l, &adresse_pc()?)
+}
+
+fn passer_a(l: &Lien, adresse: &str) -> Result<(), &'static str> {
     let mut charge = vec![0x3c, 0x01];
     charge.extend_from_slice(adresse.as_bytes());
     match l.demander(T2, &charge, &[0x3d, 0x01], Duration::from_secs(2)) {
@@ -650,19 +864,16 @@ fn brut_envoyer(l: &Lien, ordre: &str) -> Result<String, &'static str> {
         .collect())
 }
 
-fn demon() -> Result<(), dbus::Error> {
-    let casque = Arc::new(Casque::new(dossier(), Box::new(Bluez)));
-    casque.poser(Prise::Absente);
-    {
-        let c = casque.clone();
-        std::thread::spawn(move || ordres(c));
-    }
-
-    let sys = Connection::new_system()?;
+/// Le profil a sa connexion et son fil. Inscrit une fois, puis à chaque octet reçu. bluetoothd arrêté : le démon s'arrête
+/// aussi, et systemd le relance 10 s plus tard.
+fn profil(casque: Arc<Casque>, mut avis: UnixStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut canal = dbus::channel::Channel::get_private(dbus::channel::BusType::System)?;
+    canal.set_watch_enabled(true);
+    let fd = canal.watch().fd;
+    let sys = Connection::from(canal);
     let mut cr = Crossroads::new();
-    let c2 = casque.clone();
     let iface = cr.register("org.bluez.Profile1", move |b| {
-        let c3 = c2.clone();
+        let c3 = casque.clone();
         b.method("NewConnection", ("device", "fd", "props"), (), move |_, _, (_, fd, _): (dbus::Path<'static>, OwnedFd, PropMap)| {
             journal::noter("lien_ouvert", &[]);
             let brut = fd.into_fd();
@@ -687,27 +898,81 @@ fn demon() -> Result<(), dbus::Error> {
         }),
     );
 
-    let mut options: HashMap<&str, Variant<Box<dyn RefArg>>> = HashMap::new();
-    options.insert("Role", Variant(Box::new("client".to_string())));
-    options.insert("Name", Variant(Box::new("casque-sony".to_string())));
-    let pm = sys.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(5));
-    pm.method_call::<(), _, _, _>("org.bluez.ProfileManager1", "RegisterProfile", (dbus::Path::from(PROFIL), MDR, options))?;
+    sys.add_match_no_cb("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'")?;
+    sys.start_receive(
+        MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged"),
+        Box::new(move |msg, _| {
+            if msg.read3::<String, String, String>().is_ok_and(|(_, avant, _)| !avant.is_empty()) {
+                journal::erreur("bluetoothd_parti", &[]);
+                std::process::exit(1);
+            }
+            true
+        }),
+    );
 
+    let pm = sys.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(5));
+    let inscrire = || {
+        let mut options: HashMap<&str, Variant<Box<dyn RefArg>>> = HashMap::new();
+        options.insert("Role", Variant(Box::new("client".to_string())));
+        options.insert("Name", Variant(Box::new("casque-sony".to_string())));
+        pm.method_call::<(), _, _, _>("org.bluez.ProfileManager1", "RegisterProfile", (dbus::Path::from(PROFIL), MDR, options))
+    };
+    inscrire()?;
+    avis.write_all(&[0])?;
+    let attente = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut fds = [attente(fd), attente(avis.as_raw_fd())];
+    loop {
+        while sys.process(Duration::ZERO)? {}
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if fds[1].revents != 0 {
+            avis.read_exact(&mut [0])?;
+            let _ = pm.method_call::<(), _, _, _>("org.bluez.ProfileManager1", "UnregisterProfile", (dbus::Path::from(PROFIL),));
+            inscrire()?;
+            avis.write_all(&[0])?;
+        }
+    }
+}
+
+fn demon() -> Result<(), dbus::Error> {
+    let (avis, avis_profil) = UnixStream::pair().expect("socketpair");
+    let mut inscrit = avis.try_clone().expect("dup");
+    let casque = Arc::new(Casque::new(dossier(), garde(), Box::new(Bluez::new(avis))));
+    casque.poser(Prise::Absente);
+    let c = casque.clone();
+    std::thread::spawn(move || {
+        // sans profil, plus aucun lien : systemd relance le démon
+        if let Err(e) = profil(c, avis_profil) {
+            journal::erreur("profil_perdu", &[("cause", e.to_string().into())]);
+            std::process::exit(1);
+        }
+    });
+    let _ = inscrit.read_exact(&mut [0]);
+    let _ = inscrit.set_read_timeout(Some(Duration::from_secs(12)));
+    {
+        let c = casque.clone();
+        std::thread::spawn(move || ordres(c));
+        let c = casque.clone();
+        std::thread::spawn(move || c.insister());
+    }
+
+    let sys = Connection::new_system()?;
     let regle = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged").with_sender("org.bluez");
     let c5 = casque.clone();
+    let (avis, avis_lus) = UnixStream::pair().expect("socketpair");
+    let arrivee = avis.try_clone().expect("dup");
     sys.add_match(regle, move |_: (), conn, msg| {
         if let (Some(chemin), Ok((iface, changes))) = (msg.path(), msg.read2::<String, PropMap>()) {
             // Bluetooth du PC allumé : le casque ne vient pas seul, on l'appelle (multipoint : le tel le garde aussi)
             if iface == "org.bluez.Adapter1" && changes.get("Powered").and_then(|v| v.0.as_u64()) == Some(1) {
-                std::thread::spawn(|| {
+                let (c, adaptateur) = (c5.clone(), chemin.clone().into_static());
+                std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(1500));
-                    let Ok(sys) = Connection::new_system() else { return };
-                    for c in appaires(&sys, false) {
-                        let p = sys.with_proxy("org.bluez", c.clone(), Duration::from_secs(20));
-                        match p.method_call::<(), _, _, _>("org.bluez.Device1", "Connect", ()) {
-                            Ok(()) => journal::noter("casque_appele", &[("cause", "Bluetooth allumé".into())]),
-                            Err(e) => journal::alerte("casque_pas_venu", &[("cause", e.to_string().into())]),
-                        }
+                    // recoupé entre-temps : « appeler » le rallumerait
+                    let allume = Connection::new_system().is_ok_and(|s| {
+                        s.with_proxy("org.bluez", adaptateur, Duration::from_secs(2)).get("org.bluez.Adapter1", "Powered").unwrap_or(false)
+                    });
+                    if allume {
+                        let _ = c.bluetooth.appeler("Bluetooth allumé");
                     }
                 });
             }
@@ -716,6 +981,7 @@ fn demon() -> Result<(), dbus::Error> {
                 let p = conn.with_proxy("org.bluez", chemin.clone(), Duration::from_secs(2));
                 if p.get::<String>("org.bluez.Device1", "Name").map(|n| n.starts_with("WH-1000XM")).unwrap_or(false) {
                     if relie == Some(true) {
+                        let _ = (&arrivee).write_all(&[lecteurs::RELIE]);
                         relier(c5.clone());
                     } else {
                         c5.parti();
@@ -726,30 +992,33 @@ fn demon() -> Result<(), dbus::Error> {
         true
     })?;
 
-    // Un lecteur se met à jouer sur le PC : le lien revient ici s'il était ailleurs ou muet.
-    // Un lecteur qui répète « Playing » ne compte qu'une fois.
-    let c6 = casque.clone();
-    std::thread::spawn(move || {
-        let Ok(s) = Connection::new_session() else { return };
-        let regle = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged").with_path("/org/mpris/MediaPlayer2");
-        let mut jouent = HashSet::new();
-        let _ = s.add_match(regle, move |_: (), _, msg| {
-            let (Some(qui), Ok((iface, ch))) = (msg.sender(), msg.read2::<String, PropMap>()) else { return true };
-            if let (PLAYER, Some(etat)) = (iface.as_str(), ch.get("PlaybackStatus").and_then(|v| v.0.as_str())) {
-                if etat != "Playing" {
-                    jouent.remove(&*qui);
-                } else if jouent.insert(qui.to_string()) {
-                    let _ = c6.assurer();
-                }
+    for quoi in ["PrepareForSleep", "PrepareForShutdown"] {
+        let c = casque.clone();
+        let regle = MatchRule::new_signal("org.freedesktop.login1.Manager", quoi).with_sender("org.freedesktop.login1");
+        sys.add_match(regle, move |(avant,): (bool,), _, _| {
+            if avant && c.compte.lock().unwrap().tenu {
+                let c = c.clone();
+                std::thread::spawn(move || c.rendre_arret("le PC se met en veille ou s'arrête"));
             }
             true
-        });
-        loop {
-            let _ = s.process(Duration::from_secs(86400));
+        })?;
+    }
+
+    let (c6, c7) = (casque.clone(), casque.clone());
+    std::thread::spawn(move || {
+        if let Err(e) = Connection::new_session().and_then(|s| lecteurs::ecouter(c6, s, avis)) {
+            journal::erreur("lecteurs_pas_suivis", &[("cause", e.to_string().into())]);
+        }
+    });
+    std::thread::spawn(move || {
+        if let Err(e) = lecteurs::telecommande(c7, avis_lus) {
+            journal::erreur("telecommande_arretee", &[("cause", e.to_string().into())]);
         }
     });
 
-    if !casques(&sys).is_empty() {
+    if casques(&sys).is_empty() {
+        casque.parti();
+    } else {
         relier(casque);
     }
     loop {
@@ -807,6 +1076,32 @@ fn etat_json() -> String {
     format!("{base},\"batterie\":{batterie},\"codec\":{codec},\"khz\":{khz},\"message\":{message}}}")
 }
 
+/// Dort jusqu'à ce que le démon réécrive l'état, ou « au_plus » ; vrai s'il l'a réécrit.
+fn guetter(dossier: &Path, au_plus: Duration) -> bool {
+    let f = dossier.join("etat");
+    let date = || std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+    let fin = Instant::now() + au_plus;
+    let chemin = std::ffi::CString::new(dossier.as_os_str().as_encoded_bytes()).unwrap_or_default();
+    // SAFETY : le chemin vit pendant l'appel ; le descripteur est fermé à la fin de la commande
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    unsafe { libc::inotify_add_watch(fd, chemin.as_ptr(), libc::IN_MOVED_TO) };
+    let avant = date();
+    while date() == avant {
+        let reste = fin.saturating_duration_since(Instant::now());
+        if reste.is_zero() {
+            return false;
+        }
+        let mut attente = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut vu = [0u8; 4096];
+        // SAFETY : une seule entrée, et un tampon de la taille donnée
+        unsafe {
+            libc::poll(&mut attente, 1, reste.as_millis() as i32 + 1);
+            libc::read(fd, vu.as_mut_ptr().cast(), vu.len());
+        }
+    }
+    true
+}
+
 fn commander(ordre: &str) -> std::io::Result<String> {
     let mut c = UnixStream::connect(dossier().join("ordre"))?;
     c.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -834,19 +1129,12 @@ fn main() {
         }
         // pour le widget : rend la main dès que le démon réécrit l'état (casque relié ou parti), 50 s au plus
         ["attendre"] => {
-            let f = dossier().join("etat");
-            let date = || std::fs::metadata(&f).and_then(|m| m.modified()).ok();
-            let avant = date();
-            for _ in 0..200 {
-                std::thread::sleep(Duration::from_millis(250));
-                if date() != avant {
-                    std::thread::sleep(Duration::from_millis(800));
-                    break;
-                }
+            if guetter(&dossier(), Duration::from_secs(50)) {
+                std::thread::sleep(Duration::from_millis(800));
             }
             println!("{}", etat_json());
         }
-        ["mode", _] | ["brut", _, _] | ["ici"] => match commander(&if args[0] == "mode" { args[1].clone() } else { args.join(" ") }) {
+        ["mode", _] | ["seance", "debut" | "fin"] | ["brut", _, _] | ["ici" | "rendre"] => match commander(&if args[0] == "mode" { args[1].clone() } else { args.join(" ") }) {
             Ok(r) => print!("{r}"),
             Err(e) => {
                 eprintln!("le démon casque-sony ne répond pas : {e}");

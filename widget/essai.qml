@@ -3,8 +3,8 @@ import QtQuick.Window
 import QtTest
 import "contents/ui"
 
-// QT_SCALE_FACTOR=1.6 qml6 essai.qml -- barre|fenetre SORTIE.png [batterie mode porte arret message], « ? » = inconnu
-// QT_QPA_PLATFORM=offscreen qml6 essai.qml -- clics     touche la phrase, un mode et l'arrêt auto, puis dit ce qui a été appelé
+// QT_SCALE_FACTOR=1.6 qml6 essai.qml -- barre|fenetre SORTIE.png [batterie mode porte arret message db jour semaine profil], « ? » = inconnu
+// QT_QPA_PLATFORM=offscreen qml6 essai.qml -- clics     touche la phrase, un mode, deux fois « Anime » et l'arrêt auto, puis dit ce qui a été appelé
 Window {
     id: fenetre
     readonly property var a: Qt.application.arguments.slice(Qt.application.arguments.indexOf("--") + 1)
@@ -30,7 +30,13 @@ Window {
         property var arret: fenetre.oui(fenetre.a[5])
         property string message: fenetre.clics ? "Tenu par le téléphone,\ntouche pour reprendre" : (fenetre.a[6] || "").replace("\\n", "\n")
         property string attente: ""
+        property int db: parseInt(fenetre.a[7] || "72")
+        property int doseJour: parseInt(fenetre.a[8] || "18")
+        property int doseSemaine: parseInt(fenetre.a[9] || "9")
+        property string profil: fenetre.a[10] || ""
+        property bool eqLibre: true
         property var appels: []
+        function egaliser(p) { profil = profil === p ? "" : p; appels.push("égaliseur " + (profil || "d'avant")) }
         function choisir(m) { mode = m; appels.push("mode " + m) }
         function arretAuto(oui) { arret = oui; appels.push("arrêt " + oui) }
         function reprendre() { appels.push("reprendre") }
@@ -64,7 +70,7 @@ Window {
                 return;
             }
             const l = vue.width, h = vue.height;
-            for (const [x, y] of [[l * 0.3, h * 0.36], [l * 0.5, h * 0.7], [l * 0.92, h * 0.3]])
+            for (const [x, y] of [[l * 0.3, h * 0.25], [l * 0.5, h * 0.6], [l * 0.5, h * 0.82], [l * 0.5, h * 0.82], [l * 0.92, h * 0.25]])
                 souris.mouseClick(vue, x, y, Qt.LeftButton, Qt.NoModifier, 20);
             console.log("appels : " + w.appels.join(", "));
             Qt.quit();
