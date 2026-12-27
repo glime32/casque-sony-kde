@@ -18,6 +18,8 @@ They also accept a single connection for settings, so your phone and your comput
 
 ## Install
 
+**Download:** [latest release](https://github.com/glime32/casque-sony-kde/releases/latest), built for Linux x86-64.
+
 ```sh
 git clone https://github.com/glime32/casque-sony-kde
 cd casque-sony-kde

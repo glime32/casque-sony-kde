@@ -18,6 +18,8 @@ Il n'accepte aussi qu'une seule connexion pour ses réglages, donc le téléphon
 
 ## Installer
 
+**Télécharger :** [dernière version](https://github.com/glime32/casque-sony-kde/releases/latest), déjà compilé pour Linux x86-64.
+
 ```sh
 git clone https://github.com/glime32/casque-sony-kde
 cd casque-sony-kde
