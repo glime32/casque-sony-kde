@@ -1,5 +1,11 @@
 # Widget « Casque Sony »
 
+## 1.10 · Plus d'égaliseur · 26/12/2026
+### Retiré
+- Les boutons Musique, Anime et Voix, et « Suit ce qui joue » dans l'appli : l'égaliseur est désactivé, et plus rien ne le change tout seul.
+### À savoir
+- La page Égaliseur de l'appli reste, pour un réglage à la main.
+
 ## 1.8 · Arrêt auto après 1 heure · 24/12/2026
 ### Changé
 - Le casque s'éteint 1 heure après avoir été enlevé, au lieu de 15 min. C'est le PC qui compte : le casque ne connaît que « 15 min » ou « jamais ».

@@ -11,7 +11,7 @@
         "Id": "org.glime.casque",
         "License": "MIT",
         "Name": "Casque Sony",
-        "Version": "1.9"
+        "Version": "1.10"
     },
     "KPackageStructure": "Plasma/Applet",
     "X-Plasma-API-Minimum-Version": "6.0"

@@ -39,6 +39,8 @@ pub struct Suivi {
     pub annonce: Option<Instant>,
     // la dernière fois que le capteur a répondu « porté »
     porte_sur: Option<Instant>,
+    // le PC vient d'appeler le casque à son démarrage : cette arrivée ne lance aucune lecture
+    pub sans_reprise: bool,
     // le début de la lecture ou son dernier saut : on ne revient jamais avant
     repere: Option<Instant>,
     // le dernier lecteur qui a joué et l'heure de sa pause ; l'heure du mur avance aussi pendant la veille du PC
@@ -69,19 +71,6 @@ fn presents(s: &Connection) -> Vec<String> {
 fn est(s: &Connection, nom: &str, etat: &str) -> bool {
     let p = s.with_proxy(nom, "/org/mpris/MediaPlayer2", Duration::from_secs(2));
     p.get::<String>(PLAYER, "PlaybackStatus").is_ok_and(|e| e == etat)
-}
-
-/// Le nom d'appli de ce lecteur et la durée en µs, s'il joue ; rien d'autre n'est lu.
-pub fn ce_qui_joue(s: &Connection, qui: &str) -> Option<(String, Option<i64>)> {
-    if !est(s, qui, "Playing") {
-        return None;
-    }
-    let bus = s.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(2));
-    let a_lui = |n: &String| bus.method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (n,)).is_ok_and(|(o,)| o == qui);
-    let nom = presents(s).into_iter().find(a_lui)?;
-    let duree = s.with_proxy(qui, "/org/mpris/MediaPlayer2", Duration::from_secs(2)).get::<PropMap>(PLAYER, "Metadata").ok();
-    let duree = duree.and_then(|m| m.get("mpris:length").and_then(|v| v.0.as_i64().or_else(|| v.0.as_u64().map(|d| d as i64))));
-    Some((nom, duree))
 }
 
 fn dire(s: &Connection, nom: &str, ordre: &str) -> bool {
@@ -166,19 +155,28 @@ impl Casque {
 
     /// Ce que dit le capteur de port ; « avant » est vide à la première lecture d'un lien.
     pub fn porte(self: &Arc<Self>, lien: &Arc<Lien>, s: Option<&Connection>, avant: Option<bool>, porte: bool) {
-        let (place, depuis) = {
+        let (place, depuis, sans_reprise) = {
             let mut v = self.suivi.lock().unwrap();
             if porte {
                 v.porte_sur = Some(Instant::now());
             }
             // le plus récent : annoncé à l'instant, il n'y a rien à rattraper
             let depuis = v.porte_sur.map(|p| p.max(v.annonce.unwrap_or(p)).max(v.repere.unwrap_or(p)));
-            (std::mem::replace(&mut v.place, if porte { Place::Tete } else { Place::Retire }), depuis)
+            (std::mem::replace(&mut v.place, if porte { Place::Tete } else { Place::Retire }), depuis, std::mem::take(&mut v.sans_reprise))
         };
-        if porte && place != Place::Tete {
+        if porte && (place != Place::Tete || avant.is_none()) {
             let (c, l) = (self.clone(), lien.clone());
             // à part : le lien doit rester lu pendant l'attente
-            std::thread::spawn(move || c.reprendre(&l));
+            std::thread::spawn(move || {
+                c.ramener_son(&l);
+                if place != Place::Tete && !sans_reprise {
+                    c.reprendre(&l);
+                }
+            });
+        }
+        if !porte && avant != Some(false) {
+            let c = self.clone();
+            std::thread::spawn(move || c.garder_son());
         }
         // retiré, ou allumé mais pas encore mis ; un lien seulement rouvert n'arrête rien
         if let (false, true, Some(s)) = (porte, avant == Some(true) || place == Place::Absent, s) {
@@ -409,7 +407,6 @@ pub fn ecouter(casque: Arc<Casque>, s: Connection, avis: UnixStream) -> Result<(
                 casque.joue(&qui);
                 // le lien revient ici s'il était ailleurs ou muet
                 let _ = casque.assurer();
-                casque.suivre_appli(&qui);
             }
             true
         }),

@@ -1,13 +1,14 @@
 //! Les réglages de l'appli « Casque » : niveau ambiant, égaliseur, DSEE, pause si tu parles, mode d'écoute, appareils.
 //! Ordres, une ligne chacun sur le socket « ordre » : tout | niveau 1-20 | eq NOM | bandes a,b,…(10, de -6 à 6) |
-//! eq-musique | eq-anime | eq-voix (redemander le même remet l'égaliseur d'avant) | dsee oui|non | parle oui|non | ecoute standard|fond|cinema | vers pc|NUMÉRO | eteindre
+//! dsee oui|non | parle oui|non | ecoute standard|fond|cinema | vers pc|NUMÉRO | eteindre
 //! Trames : mos9527/SonyHeadphonesClient et marconvcm/sony-device-center (MIT). Chaque changement est relu.
 
 use crate::{adresse_pc, journal, passer_a, Casque, Lien, PATIENCE, T1, T2};
 use std::time::Duration;
 
+const AUCUN: u8 = 0x00;
 const REGLAGES: [(&str, u8); 9] = [
-    ("Aucun", 0x00),
+    ("Aucun", AUCUN),
     ("Heavy", 0x30),
     ("Clear", 0x31),
     ("Hard", 0x32),
@@ -18,12 +19,6 @@ const REGLAGES: [(&str, u8); 9] = [
     ("Perso 2", 0xa2),
 ];
 const MANUEL: u8 = 0xa0;
-// 31, 63, 125, 250, 500 Hz, 1, 2, 4, 8 et 16 kHz
-const PROFILS: [(&str, [i8; 10]); 3] = [
-    ("musique", [0; 10]),
-    ("anime", [1, 1, 0, -1, 0, 1, 2, 2, 1, 0]),
-    ("voix", [-4, -3, -2, -1, 1, 2, 3, 2, 0, -1]),
-];
 const FOND: u8 = 0x09;
 const CINEMA: u8 = 0x04;
 
@@ -88,14 +83,6 @@ impl Plus {
         true
     }
 
-    pub fn lu(&self) -> bool {
-        self.eq.is_some()
-    }
-
-    pub fn profil(&self) -> Option<&'static str> {
-        PROFILS.iter().find(|p| self.eq == Some(MANUEL) && self.bandes == p.1).map(|p| p.0)
-    }
-
     pub fn json(&self, bruit: &[u8]) -> String {
         let nom = self.eq.map(|id| REGLAGES.iter().find(|r| r.1 == id).map_or("Autre", |r| r.0));
         let ecoute = match (self.fond, self.cinema) {
@@ -112,11 +99,10 @@ impl Plus {
             .map(|(i, a)| format!("{{\"n\":{i},\"nom\":{},\"pc\":{},\"son\":{}}}", texte(&a.nom), a.adresse == self.pc, a.place == self.son))
             .collect();
         format!(
-            ",\"niveau\":{},\"eq\":{},\"bandes\":{:?},\"profil\":{},\"eq_libre\":{},\"dsee\":{},\"parle\":{},\"ecoute\":{ecoute},\"appareils\":[{}]",
+            ",\"niveau\":{},\"eq\":{},\"bandes\":{:?},\"eq_libre\":{},\"dsee\":{},\"parle\":{},\"ecoute\":{ecoute},\"appareils\":[{}]",
             bruit.get(6).map_or("null".into(), u8::to_string),
             nom.map_or("null".into(), texte),
             self.bandes,
-            self.profil().map_or("null".into(), texte),
             oui(self.eq_libre),
             oui(self.dsee),
             oui(self.parle),
@@ -192,7 +178,6 @@ impl Casque {
                 }
                 self.bandes(&b)?;
             }
-            "eq-musique" | "eq-anime" | "eq-voix" => self.profil(&quoi[3..], true)?,
             "dsee" => {
                 let o = choix()?;
                 let l = self.assurer()?;
@@ -245,35 +230,8 @@ impl Casque {
         self.egaliseur(&t, |p| p.bandes == b)
     }
 
-    /// Un profil s'écrit dans « Manuel » : l'égaliseur d'avant est d'abord gardé ; « bascule » : redemander le profil le remet.
-    pub fn profil(&self, nom: &str, bascule: bool) -> Result<(), &'static str> {
-        let voulu = PROFILS.iter().find(|p| p.0 == nom).ok_or("profil inconnu")?.1;
-        let l = self.assurer()?;
-        self.lire_egaliseur(&l);
-        let (libre, actuel, eq, bandes) = {
-            let p = &self.etat.lock().unwrap().plus;
-            (p.eq_libre, p.profil(), p.eq.ok_or("égaliseur illisible")?, p.bandes.clone())
-        };
-        if libre == Some(false) {
-            return Err("le mode d'écoute bloque l'égaliseur");
-        }
-        let f = self.garde.join("egaliseur-avant");
-        if actuel == Some(nom) {
-            if !bascule {
-                return Ok(());
-            }
-            let avant = std::fs::read_to_string(&f).unwrap_or_default();
-            let mut mots = avant.split_whitespace();
-            let id: u8 = mots.next().and_then(|m| m.parse().ok()).ok_or("pas d'égaliseur d'avant")?;
-            let b: Vec<i8> = mots.filter_map(|m| m.parse().ok()).collect();
-            return if id == MANUEL && b.len() == 10 { self.bandes(&b) } else { self.egaliseur(&[id, 0], |p| p.eq == Some(id)) };
-        }
-        // « Manuel » à plat ressemble au profil musique : sans rien de gardé, c'est son réglage
-        if actuel.is_none() || !f.exists() {
-            let b: Vec<String> = bandes.iter().map(i8::to_string).collect();
-            std::fs::write(&f, format!("{eq} {}\n", b.join(" "))).map_err(|_| "l'égaliseur d'avant n'a pas pu être gardé")?;
-        }
-        self.bandes(&voulu)
+    pub fn couper_egaliseur(&self) -> Result<(), &'static str> {
+        self.egaliseur(&[AUCUN, 0], |p| p.eq == Some(AUCUN))
     }
 
     fn egaliseur(&self, suite: &[u8], bon: impl Fn(&Plus) -> bool) -> Result<(), &'static str> {

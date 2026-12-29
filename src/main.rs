@@ -2,12 +2,14 @@
 //!
 //! `casque-sony`              démon : relie le casque dès qu'il se connecte, suit le mode du bruit et le capteur
 //!                            de port, met en pause les lecteurs quand le casque est retiré et relance le dernier quand
-//!                            il est remis ou rallumé, avant 20 min (lecteurs.rs) ; l'éteint 1 h après (arret.rs).
+//!                            il est remis ou rallumé, avant 20 min (lecteurs.rs), et le son avec, s'il était passé sur
+//!                            les haut-parleurs après le retrait (sortie.rs) ; l'éteint 1 h après (arret.rs) ;
+//!                            l'appelle au démarrage du PC (demarrage.rs).
 //! `casque-sony etat`         une ligne JSON pour le widget : relié, porté, mode, batterie, codec, fréquence,
 //!                            ou la phrase à afficher quand un autre appareil tient le lien.
 //! `casque-sony carte`        pareil, après avoir repris le lien : la carte du widget vient de s'ouvrir.
-//! `casque-sony mode nc|ambiant|aucun|arret-oui|arret-non|eq-musique|eq-anime|eq-voix`
-//! `casque-sony mode suivi-oui|suivi-non|revision-oui|revision-non`, `casque-sony seance debut|fin` : voir auto.rs.
+//! `casque-sony mode nc|ambiant|aucun|arret-oui|arret-non`
+//! `casque-sony mode revision-oui|revision-non`, `casque-sony seance debut|fin` : voir auto.rs.
 //! `casque-sony rendre`       le casque retrouve ses 15 min : avant de le couper du PC exprès.
 //!
 //! L'appli « Casque » parle au même démon par le socket « ordre » : voir reglages.rs.
@@ -30,15 +32,18 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod arret;
 mod auto;
+mod demarrage;
 mod journal;
 mod lecteurs;
 mod oreille;
 mod reglages;
+mod sortie;
 
 const MDR: &str = "956c7b26-d49a-4ba8-b03f-b17d393cb6e2";
 const PROFIL: &str = "/fr/glime/casque";
@@ -104,13 +109,12 @@ impl Etat {
     fn ecrire(&self, dossier: &Path) {
         let opt = |o: Option<bool>| o.map(|p| p.to_string()).unwrap_or("null".into());
         let s = format!(
-            "{{\"relie\":{},\"lien\":\"{}\",\"mode\":{},\"porte\":{},\"arret\":{},\"suivi\":{},\"revision\":{},\"db\":{},\"dose_jour\":{},\"dose_semaine\":{}{}}}\n",
+            "{{\"relie\":{},\"lien\":\"{}\",\"mode\":{},\"porte\":{},\"arret\":{},\"revision\":{},\"db\":{},\"dose_jour\":{},\"dose_semaine\":{}{}}}\n",
             self.lien == Prise::Ici,
             self.lien.nom(),
             self.mode.map(|m| format!("\"{m}\"")).unwrap_or("null".into()),
             opt(self.porte),
             opt(self.arret),
-            self.auto.suivi,
             self.auto.revision,
             self.db.map_or("null".into(), |d| d.to_string()),
             self.dose_jour,
@@ -261,9 +265,14 @@ trait Bluetooth: Send + Sync {
     fn degager(&self);
     /// Fait venir le casque, Bluetooth du PC allumé au besoin.
     fn appeler(&self, cause: &str) -> Result<(), &'static str>;
+    /// Un seul appel, sans rien allumer ni débloquer ; vrai si le casque est venu.
+    fn tenter(&self) -> bool;
     fn session(&self) -> Option<Connection>;
     /// Le son du PC sort dans le casque.
     fn son_pret(&self) -> bool;
+    fn sorties(&self) -> Option<sortie::Sorties>;
+    /// Le son du PC passe sur cette sortie, à ce volume s'il est donné.
+    fn choisir(&self, sortie: &str, volume: Option<&[u32]>) -> bool;
     /// Tant que ce fichier est ouvert, le PC attend un peu avant de se mettre en veille.
     fn retenir_veille(&self) -> Option<File>;
 }
@@ -295,7 +304,7 @@ impl Casque {
         let oreille = Mutex::new(oreille::Oreille::ouvrir(&garde.join("ecoute")));
         let compte = Mutex::new(arret::Compte::ouvrir(&garde));
         let etat = Mutex::new(Etat { auto: auto::Choix::ouvrir(&garde), ..Default::default() });
-        let auto = Mutex::new(auto::Auto::ouvrir(&garde));
+        let auto = Mutex::new(auto::Auto::default());
         Casque { dossier, garde, oreille, auto, compte, compte_change: Condvar::new(), arret_seul: Mutex::default(), arret_apres: arret::delai(), etat, lien: Mutex::default(), ouvert: Condvar::new(), reprise: Mutex::default(), occupe: Mutex::default(), occupe_change: Condvar::new(), vue: Mutex::default(), suivi: Mutex::default(), bluetooth }
     }
 
@@ -433,7 +442,9 @@ impl Casque {
         self.arret_parti();
         self.poser(Prise::Absente);
         self.bluetooth.degager();
-        self.suivi.lock().unwrap().place = lecteurs::Place::Absent;
+        let mut v = self.suivi.lock().unwrap();
+        v.place = lecteurs::Place::Absent;
+        v.sans_reprise = false;
     }
 
     /// Vrai une seule fois par ouverture de la carte : ouverte, le widget relit toutes les 2 s ; fermée, toutes les 30 s.
@@ -662,7 +673,7 @@ impl Bluetooth for Bluez {
             let sans_reponse = e.name() == Some("org.freedesktop.DBus.Error.NoReply");
             if !sans_reponse && !occupe(&e) {
                 // BlueZ croit parfois l'ancien lien encore ouvert ; ceci ne touche pas au son. Seulement dans ce cas :
-                // pendant un appel en cours, DisconnectProfile le coince pour de bon (26/12)
+                // pendant un appel en cours, DisconnectProfile le coince pour de bon
                 if e.name().is_some_and(|n| n.ends_with(".ProfileUnavailable")) {
                     let _ = p.method_call::<(), _, _, _>("org.bluez.Device1", "DisconnectProfile", (MDR,));
                 }
@@ -701,6 +712,16 @@ impl Bluetooth for Bluez {
         if !casques(&sys).is_empty() || self.appeler_tous(&sys, cause) { Ok(()) } else { Err("casque introuvable : allume-le, près du PC") }
     }
 
+    fn tenter(&self) -> bool {
+        let Ok(sys) = Connection::new_system() else { return false };
+        let adaptateur = sys.with_proxy("org.bluez", "/org/bluez/hci0", Duration::from_secs(5));
+        adaptateur.get::<bool>("org.bluez.Adapter1", "Powered").unwrap_or(false)
+            && appaires(&sys, false).into_iter().any(|c| {
+                let p = sys.with_proxy("org.bluez", c, Duration::from_secs(20));
+                p.method_call::<(), _, _, _>("org.bluez.Device1", "Connect", ()).is_ok()
+            })
+    }
+
     fn session(&self) -> Option<Connection> {
         Connection::new_session().ok()
     }
@@ -710,6 +731,16 @@ impl Bluetooth for Bluez {
         let Ok(o) = Command::new("pactl").arg("get-default-sink").output() else { return false };
         let sortie = String::from_utf8_lossy(&o.stdout);
         casques(&sys).iter().any(|c| c.rsplit("dev_").next().is_some_and(|adresse| sortie.contains(adresse)))
+    }
+
+    fn sorties(&self) -> Option<sortie::Sorties> {
+        let sys = Connection::new_system().ok()?;
+        let adresses: Vec<String> = casques(&sys).iter().filter_map(|c| Some(c.rsplit_once("dev_")?.1.to_string())).collect();
+        sortie::lire(&adresses)
+    }
+
+    fn choisir(&self, sortie: &str, volume: Option<&[u32]>) -> bool {
+        sortie::choisir(sortie, volume)
     }
 }
 
@@ -739,7 +770,8 @@ fn relier(casque: Arc<Casque>) {
     std::thread::spawn(move || {
         // le lien des réglages s'ouvre quand le casque a fini de poser le son
         let depart = Instant::now();
-        let pret = casque.attendre_son();
+        // sa sortie suffit : le son du PC peut être resté sur les haut-parleurs
+        let pret = casque.attendre_sortie().is_some();
         journal::noter("casque_arrive", &[("son", pret.into()), ("ms", (depart.elapsed().as_millis() as u64).into())]);
         let _ = casque.assurer();
         // à son branchement, le téléphone prend ce lien 5 s pour savoir qui a le casque : le reprendre une fois,
@@ -795,10 +827,7 @@ fn ordre(casque: &Arc<Casque>, ligne: &str) -> Result<String, &'static str> {
         }
         "nc" | "ambiant" | "aucun" => casque.regler(ligne)?,
         "arret-oui" | "arret-non" => casque.arret_auto(ligne == "arret-oui")?,
-        "suivi-oui" | "suivi-non" | "revision-oui" | "revision-non" => {
-            let (quoi, v) = ligne.split_once('-').unwrap();
-            casque.choisir_auto(quoi, v == "oui")?;
-        }
+        "revision-oui" | "revision-non" => casque.choisir_revision(ligne == "revision-oui")?,
         "seance debut" | "seance fin" => casque.seance(ligne == "seance debut"),
         "rendre" => casque.rendre_arret("coupé du PC exprès"),
         "ici" => passer_ici(&*casque.assurer()?)?,
@@ -958,6 +987,8 @@ fn demon() -> Result<(), dbus::Error> {
     let sys = Connection::new_system()?;
     let regle = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged").with_sender("org.bluez");
     let c5 = casque.clone();
+    let vu = Arc::new(AtomicBool::new(false));
+    let deja_vu = vu.clone();
     let (avis, avis_lus) = UnixStream::pair().expect("socketpair");
     let arrivee = avis.try_clone().expect("dup");
     sys.add_match(regle, move |_: (), conn, msg| {
@@ -981,6 +1012,7 @@ fn demon() -> Result<(), dbus::Error> {
                 let p = conn.with_proxy("org.bluez", chemin.clone(), Duration::from_secs(2));
                 if p.get::<String>("org.bluez.Device1", "Name").map(|n| n.starts_with("WH-1000XM")).unwrap_or(false) {
                     if relie == Some(true) {
+                        vu.store(true, Ordering::SeqCst);
                         let _ = (&arrivee).write_all(&[lecteurs::RELIE]);
                         relier(c5.clone());
                     } else {
@@ -1016,8 +1048,12 @@ fn demon() -> Result<(), dbus::Error> {
         }
     });
 
+    let premier = demarrage::premier(&casque.garde);
     if casques(&sys).is_empty() {
         casque.parti();
+        if premier {
+            std::thread::spawn(move || casque.au_demarrage(&deja_vu));
+        }
     } else {
         relier(casque);
     }

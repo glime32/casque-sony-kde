@@ -24,8 +24,6 @@ Contenu {
     property int db: -1
     property int doseJour: 0
     property int doseSemaine: 0
-    property string profil: ""
-    property bool eqLibre: true
     // phrase à la place du codec quand le lien n'est pas au PC
     property string message: ""
     // réglage touché, pas encore confirmé par le casque
@@ -78,8 +76,6 @@ Contenu {
         db = e.db ?? -1;
         doseJour = e.dose_jour ?? 0;
         doseSemaine = e.dose_semaine ?? 0;
-        profil = e.profil ?? "";
-        eqLibre = e.eq_libre !== false;
     }
 
     function lire() {
@@ -102,12 +98,6 @@ Contenu {
     function choisir(m) {
         mode = m;
         envoyer(m);
-    }
-
-    // toucher le profil allumé remet l'égaliseur d'avant
-    function egaliser(p) {
-        profil = profil === p ? "" : p;
-        envoyer("eq-" + p);
     }
 
     function arretAuto(oui) {

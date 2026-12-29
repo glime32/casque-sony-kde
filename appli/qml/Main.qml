@@ -246,9 +246,6 @@ Window {
                     }
                 }
             }
-            Inter { id: suivi; x: 40; y: 27; Accessible.name: "Suit ce qui joue"; allume: f.valeur("suivi", false); onTouche: f.demander(allume ? "suivi-non" : "suivi-oui", { suivi: !allume }) }
-            Text { x: 98; y: 20; text: "Suit ce qui joue"; color: f.encre; font { pixelSize: 16; weight: Font.DemiBold } }
-            Gris { x: 98; y: 42; text: suivi.allume ? "Épisode : voix. Musique : musique" : "Non" }
             Onglets {
                 anchors.horizontalCenter: parent.horizontalCenter
                 y: 508

@@ -13,14 +13,9 @@ Item {
     readonly property color creux: Qt.alpha(dessin, 0.08)
     readonly property real petit: Kirigami.Theme.defaultFont.pointSize * 0.85
     readonly property var modes: [
-        { id: "nc", nom: "Réduction de bruit", icone: true },
-        { id: "ambiant", nom: "Ambiant", icone: true },
-        { id: "aucun", nom: "Désactivé", icone: true }
-    ]
-    readonly property var profils: [
-        { id: "musique", nom: "Musique" },
-        { id: "anime", nom: "Anime" },
-        { id: "voix", nom: "Voix" }
+        { id: "nc", nom: "Réduction de bruit" },
+        { id: "ambiant", nom: "Ambiant" },
+        { id: "aucun", nom: "Désactivé" }
     ]
     readonly property bool fort: w.doseJour >= 100 || w.doseSemaine >= 100
     readonly property int actif: ["nc", "ambiant", "aucun"].indexOf(w.mode)
@@ -75,7 +70,7 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
-                    implicitHeight: colonne.implicitHeight + Kirigami.Units.largeSpacing * (modelData.icone ? 2 : 1)
+                    implicitHeight: colonne.implicitHeight + Kirigami.Units.largeSpacing * 2
                     cursorShape: Qt.PointingHandCursor
                     onClicked: rail.touche(modelData.id)
                     Column {
@@ -84,10 +79,9 @@ Item {
                         width: parent.width - Kirigami.Units.smallSpacing * 2
                         spacing: 2
                         Icone {
-                            visible: modelData.icone === true
                             anchors.horizontalCenter: parent.horizontalCenter
                             width: Kirigami.Units.iconSizes.smallMedium; height: width
-                            mode: visible ? modelData.id : "nc"
+                            mode: modelData.id
                             couleur: index === rail.actif ? f.sombre : f.dessin
                         }
                         Mot {
@@ -213,15 +207,6 @@ Item {
             actif: f.actif
             attend: f.w.attente === f.w.mode
             onTouche: id => f.w.choisir(id)
-        }
-
-        Rail {
-            enabled: f.w.eqLibre
-            opacity: enabled ? 1 : 0.35
-            choix: f.profils
-            actif: ["musique", "anime", "voix"].indexOf(f.w.profil)
-            attend: f.w.attente.startsWith("eq-")
-            onTouche: id => f.w.egaliser(id)
         }
 
         Mot {

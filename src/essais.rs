@@ -111,6 +111,7 @@ struct Dedans {
     autre_bout: Mutex<Option<UnixStream>>,
     fige: AtomicBool,
     liens: AtomicUsize,
+    appels: AtomicUsize,
     parti: AtomicBool,
     humeurs: Mutex<VecDeque<Humeur>>,
     porte: AtomicU8,
@@ -118,6 +119,7 @@ struct Dedans {
     salon: Mutex<Option<String>>,
     eteint: AtomicBool,
     occupe: AtomicBool,
+    sorties: Mutex<Option<sortie::Sorties>>,
 }
 
 struct Faux {
@@ -153,6 +155,11 @@ impl Bluetooth for Faux {
         Ok(())
     }
 
+    fn tenter(&self) -> bool {
+        self.dedans.appels.fetch_add(1, Ordering::SeqCst);
+        !self.dedans.eteint.load(Ordering::SeqCst)
+    }
+
     fn session(&self) -> Option<Connection> {
         self.dedans.salon.lock().unwrap().as_deref().map(sur)
     }
@@ -163,6 +170,23 @@ impl Bluetooth for Faux {
 
     fn son_pret(&self) -> bool {
         !self.dedans.sans_son.load(Ordering::SeqCst)
+    }
+
+    fn sorties(&self) -> Option<sortie::Sorties> {
+        if a_part() { sortie::lire(&["AA_BB_CC_DD_EE_09".into()]) } else { self.dedans.sorties.lock().unwrap().clone() }
+    }
+
+    fn choisir(&self, sortie: &str, volume: Option<&[u32]>) -> bool {
+        if a_part() {
+            return sortie::choisir(sortie, volume);
+        }
+        let mut s = self.dedans.sorties.lock().unwrap();
+        let s = s.as_mut().unwrap();
+        s.actuelle = sortie.into();
+        if let (Some(v), Some(c)) = (volume, &mut s.casque) {
+            c.1 = v.into();
+        }
+        true
     }
 }
 
@@ -340,7 +364,7 @@ fn l_appli_lit_tout() {
     ordre(&c, "vers 1").unwrap();
     let e = lu(&c);
     for bout in [
-        "\"niveau\":10,\"eq\":\"Heavy\",\"bandes\":[4, 4, -1, -1, 0, 0, 0, 0, 0, 0],\"profil\":null,\"eq_libre\":true",
+        "\"niveau\":10,\"eq\":\"Heavy\",\"bandes\":[4, 4, -1, -1, 0, 0, 0, 0, 0, 0],\"eq_libre\":true",
         "\"dsee\":true,\"parle\":false,\"ecoute\":\"standard\"",
         "{\"n\":0,\"nom\":\"Portable\",\"pc\":true,\"son\":false},{\"n\":1,\"nom\":\"Tel \\\"de\\\" moi\",\"pc\":false,\"son\":true}]}",
     ] {
@@ -427,24 +451,6 @@ fn la_dose_suit_l_oms_et_previent_une_fois() {
     assert!(o.compter(101, 90, heure * 3).unwrap().contains("semaine"));
     assert!(o.compter(101, 90, heure).is_none(), "déjà dit");
     assert!(o.doses(107).1 > 0.9 && o.doses(108).1 == 0.0, "sept jours, puis oublié");
-}
-
-#[test]
-fn un_profil_puis_l_egaliseur_d_avant() {
-    let (c, _) = casque("profil", &[]);
-    ordre(&c, "eq-voix").unwrap();
-    assert!(lu(&c).contains("\"profil\":\"voix\""));
-    ordre(&c, "eq-anime").unwrap();
-    ordre(&c, "eq-anime").unwrap();
-    assert!(lu(&c).contains("\"eq\":\"Heavy\"") && lu(&c).contains("\"profil\":null"));
-    // sa courbe à lui, dans « Manuel », n'est jamais perdue
-    ordre(&c, "bandes 6,5,4,3,2,1,0,-1,-2,-3").unwrap();
-    ordre(&c, "eq-musique").unwrap();
-    assert!(lu(&c).contains("\"profil\":\"musique\""));
-    ordre(&c, "eq-musique").unwrap();
-    assert!(lu(&c).contains("\"bandes\":[6, 5, 4, 3, 2, 1, 0, -1, -2, -3]"));
-    ordre(&c, "ecoute cinema").unwrap();
-    assert!(ordre(&c, "eq-voix").is_err());
 }
 
 /// Un bus à part et un faux navigateur dessus, qui compte ses « Play » et dit ses changements comme un vrai.
@@ -604,6 +610,27 @@ fn remis_l_episode_repart_jusqu_a_vingt_minutes() {
         capteur(&c, &d, &s, PORTE);
         assert!(if attendu { salon.repart() } else { salon.reste_en_pause() }, "{minutes} min");
     }
+}
+
+#[test]
+fn appele_au_demarrage_il_ne_lance_aucune_lecture() {
+    let (c, d, salon, s) = devant_un_episode("demarrage");
+    c.geste(&s, "Pause");
+    for (sans_reprise, attendu) in [(true, false), (false, true)] {
+        c.suivi.lock().unwrap().place = lecteurs::Place::Absent;
+        c.suivi.lock().unwrap().sans_reprise = sans_reprise;
+        c.etat.lock().unwrap().porte = None;
+        capteur(&c, &d, &s, PORTE);
+        assert!(if attendu { salon.repart() } else { salon.reste_en_pause() });
+    }
+}
+
+#[test]
+fn un_seul_demarrage_compte() {
+    let (c, _) = casque("premier", &[]);
+    let _ = std::fs::remove_file(c.garde.join("demarrage"));
+    assert!(demarrage::premier(&c.garde));
+    assert!(!demarrage::premier(&c.garde));
 }
 
 #[test]
@@ -798,66 +825,11 @@ fn la_lecture_au_doigt_ne_met_jamais_en_pause() {
     assert!(salon.joue());
 }
 
-#[test]
-fn le_profil_vient_de_l_appli_ou_de_la_duree() {
-    let minutes = |m: i64| Some(m * 60_000_000);
-    for (appli, duree, attendu) in [
-        ("org.mpris.MediaPlayer2.io.bassi.Amberol", minutes(40), Some("musique")),
-        ("org.mpris.MediaPlayer2.chromium.instance42", minutes(24), Some("voix")),
-        ("org.mpris.MediaPlayer2.chromium.instance42", minutes(4), Some("musique")),
-        ("org.mpris.MediaPlayer2.chromium.instance42", None, None),
-        ("org.mpris.MediaPlayer2.mpv", Some(0), None),
-    ] {
-        assert_eq!(auto::profil_pour(appli, duree), attendu, "{appli} {duree:?}");
-    }
-}
-
 fn dans_l_etat(c: &Casque, bout: &str) -> bool {
     (0..60).any(|_| {
         std::thread::sleep(Duration::from_millis(50));
         lu(c).contains(bout)
     })
-}
-
-#[test]
-fn eteint_l_egaliseur_ne_suit_rien() {
-    let (c, _, salon, _s) = devant_un_episode("suit-pas");
-    salon.lui("Pause");
-    salon.lui("Play");
-    c.seance(true);
-    std::thread::sleep(Duration::from_millis(1200));
-    let e = lu(&c);
-    assert!(e.contains("\"suivi\":false,\"revision\":false") && e.contains("\"eq\":\"Heavy\"") && !e.contains("\"ecoute\":\"fond\""), "{e}");
-}
-
-#[test]
-fn l_egaliseur_suit_ce_qui_joue() {
-    let (c, d, salon, _s) = devant_un_episode("suit");
-    ordre(&c, "suivi-oui").unwrap();
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""), "déjà en train de jouer : {}", lu(&c));
-    salon.lui("Pause");
-    salon.minutes.store(4, Ordering::SeqCst);
-    salon.lui("Play");
-    assert!(dans_l_etat(&c, "\"profil\":\"musique\""));
-    // réglé à la main : le morceau suivant n'y touche pas
-    ordre(&c, "eq Hard").unwrap();
-    salon.lui("Pause");
-    salon.lui("Play");
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(lu(&c).contains("\"eq\":\"Hard\""));
-    // le son sort des haut-parleurs : rien
-    d.sans_son.store(true, Ordering::SeqCst);
-    salon.minutes.store(24, Ordering::SeqCst);
-    salon.lui("Pause");
-    salon.lui("Play");
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(lu(&c).contains("\"eq\":\"Hard\""));
-    d.sans_son.store(false, Ordering::SeqCst);
-    salon.lui("Pause");
-    salon.lui("Play");
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""));
-    ordre(&c, "suivi-non").unwrap();
-    assert!(lu(&c).contains("\"eq\":\"Hard\"") && lu(&c).contains("\"suivi\":false"), "son réglage revient : {}", lu(&c));
 }
 
 /// Le démon relancé : même mémoire sur disque, même casque.
@@ -868,40 +840,35 @@ fn relance(c: Arc<Casque>, d: &Arc<Dedans>) -> Arc<Casque> {
 }
 
 #[test]
-fn le_suivi_coupe_apres_une_relance_rend_son_egaliseur() {
-    let (c, d, salon, _s) = devant_un_episode("suit-relance");
-    ordre(&c, "suivi-oui").unwrap();
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""));
+fn l_egaliseur_ne_bouge_jamais_seul() {
+    let (c, _, salon, _s) = devant_un_episode("eq-seul");
     salon.lui("Pause");
+    salon.lui("Play");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(lu(&c).contains("\"eq\":\"Heavy\""), "{}", lu(&c));
+    for vieux in ["eq-musique", "eq-anime", "eq-voix", "suivi-oui"] {
+        assert!(ordre(&c, vieux).is_err(), "{vieux}");
+    }
+}
+
+#[test]
+fn la_courbe_laissee_par_le_suivi_est_coupee_une_fois() {
+    let (c, d) = casque("suivi-reste", &[]);
+    c.assurer().map(drop).unwrap();
+    ordre(&c, "bandes -4,-3,-2,-1,1,2,3,2,0,-1").unwrap();
+    for f in ["egaliseur-suivi", "egaliseur-avant", "suivre-appli"] {
+        std::fs::write(c.garde.join(f), "voix").unwrap();
+    }
     let c = relance(c, &d);
     c.assurer().map(drop).unwrap();
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""));
-    ordre(&c, "suivi-non").unwrap();
-    assert!(dans_l_etat(&c, "\"eq\":\"Heavy\""), "{}", lu(&c));
-}
-
-#[test]
-fn le_suivi_coupe_sans_casque_rend_son_egaliseur_au_retour() {
-    let (c, d, salon, _s) = devant_un_episode("suit-absent");
-    ordre(&c, "suivi-oui").unwrap();
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""));
-    salon.lui("Pause");
-    d.parti.store(true, Ordering::SeqCst);
-    c.parti();
-    ordre(&c, "suivi-non").unwrap();
-    d.parti.store(false, Ordering::SeqCst);
+    assert!(dans_l_etat(&c, "\"eq\":\"Aucun\""), "{}", lu(&c));
+    assert!(jusqu_a(|| !c.garde.join("egaliseur-suivi").exists() && !c.garde.join("suivre-appli").exists()));
+    // réglé à la main ensuite : le lien suivant n'y touche plus
+    ordre(&c, "eq Hard").unwrap();
+    let c = relance(c, &d);
     c.assurer().map(drop).unwrap();
-    assert!(dans_l_etat(&c, "\"eq\":\"Heavy\""), "{}", lu(&c));
-}
-
-#[test]
-fn le_suivi_coupe_rend_un_egaliseur_manuel_a_plat() {
-    let (c, _, _salon, _s) = devant_un_episode("suit-plat");
-    ordre(&c, "bandes 0,0,0,0,0,0,0,0,0,0").unwrap();
-    ordre(&c, "suivi-oui").unwrap();
-    assert!(dans_l_etat(&c, "\"profil\":\"voix\""));
-    ordre(&c, "suivi-non").unwrap();
-    assert!(lu(&c).contains("\"bandes\":[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"), "{}", lu(&c));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(lu(&c).contains("\"eq\":\"Hard\""), "{}", lu(&c));
 }
 
 #[test]
@@ -1143,4 +1110,175 @@ fn attendre_rend_la_main_quand_l_etat_change() {
         assert!((200..1000).contains(&debut.elapsed().as_millis()), "{:?}", debut.elapsed());
     });
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+const HP: &str = "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink";
+const ECRAN: &str = "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI1__sink";
+const XM6: &str = "bluez_output.AA_BB_CC_DD_EE_09.1";
+
+/// Vrai dans tools/essai-sortie.sh seulement : un PipeWire à part, avec des sorties qui ne sonnent nulle part.
+fn a_part() -> bool {
+    std::env::var_os("CASQUE_SON_A_PART").is_some()
+}
+
+/// Un casque porté, le son dedans.
+fn le_son_au_casque(nom: &str) -> (Arc<Casque>, Arc<Dedans>) {
+    let (c, d) = casque(nom, &[]);
+    *d.sorties.lock().unwrap() = Some(sortie::Sorties { actuelle: XM6.into(), casque: Some((XM6.into(), vec![8520, 8520])) });
+    c.assurer().map(drop).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    (c, d)
+}
+
+fn il_choisit(d: &Dedans, sortie: &str) {
+    d.sorties.lock().unwrap().as_mut().unwrap().actuelle = sortie.into();
+}
+
+fn sort_dans(d: &Dedans) -> String {
+    std::thread::sleep(Duration::from_millis(500));
+    d.sorties.lock().unwrap().as_ref().unwrap().actuelle.clone()
+}
+
+#[test]
+fn remis_le_son_quitte_les_haut_parleurs() {
+    let (c, d) = le_son_au_casque("son-revient");
+    for _ in 0..2 {
+        poser_code(&c, &d, RETIRE);
+        assert_eq!(sort_dans(&d), XM6, "retiré, le son ne bouge pas de lui-même");
+        il_choisit(&d, HP);
+        poser_code(&c, &d, PORTE);
+        assert_eq!(sort_dans(&d), XM6);
+    }
+}
+
+#[test]
+fn choisis_casque_sur_la_tete_les_haut_parleurs_restent() {
+    let (c, d) = le_son_au_casque("son-choisi");
+    il_choisit(&d, HP);
+    poser_code(&c, &d, RETIRE);
+    std::thread::sleep(Duration::from_millis(200));
+    poser_code(&c, &d, PORTE);
+    assert_eq!(sort_dans(&d), HP);
+    // un premier retour compte une seule fois : ensuite, un choix fait casque sur la tête reste
+    il_choisit(&d, XM6);
+    poser_code(&c, &d, RETIRE);
+    std::thread::sleep(Duration::from_millis(200));
+    poser_code(&c, &d, PORTE);
+    assert_eq!(sort_dans(&d), XM6);
+    il_choisit(&d, HP);
+    c.lacher(&c.actif().unwrap());
+    c.assurer().map(drop).unwrap();
+    assert_eq!(sort_dans(&d), HP);
+}
+
+#[test]
+fn une_autre_sortie_n_est_jamais_quittee() {
+    for (nom, autre) in [("son-hdmi", ECRAN), ("son-enceinte", "bluez_output.AA_BB_CC_DD_EE_08.1")] {
+        let (c, d) = le_son_au_casque(nom);
+        poser_code(&c, &d, RETIRE);
+        std::thread::sleep(Duration::from_millis(200));
+        il_choisit(&d, autre);
+        poser_code(&c, &d, PORTE);
+        assert_eq!(sort_dans(&d), autre);
+    }
+}
+
+/// Retiré, haut-parleurs 5 s après, éteint 10 min plus tard, rallumé sur la tête des heures après.
+#[test]
+fn eteint_entre_temps_le_son_revient_quand_sa_sortie_arrive() {
+    let (c, d) = le_son_au_casque("son-rallume");
+    poser_code(&c, &d, RETIRE);
+    std::thread::sleep(Duration::from_millis(200));
+    *d.sorties.lock().unwrap() = Some(sortie::Sorties { actuelle: HP.into(), casque: None });
+    // le démon est même relancé pendant ce temps
+    let c = relance(c, &d);
+    d.porte.store(PORTE, Ordering::SeqCst);
+    c.assurer().map(drop).unwrap();
+    assert_eq!(sort_dans(&d), HP);
+    d.sorties.lock().unwrap().as_mut().unwrap().casque = Some((XM6.into(), vec![60000, 60000]));
+    assert_eq!(sort_dans(&d), XM6);
+    let volume = d.sorties.lock().unwrap().as_ref().unwrap().casque.clone().unwrap().1;
+    assert_eq!(volume, [8520, 8520], "jamais plus fort qu'au retrait");
+}
+
+#[test]
+fn rallume_sur_la_table_le_son_attend_la_tete() {
+    let (c, d) = le_son_au_casque("son-table");
+    poser_code(&c, &d, RETIRE);
+    std::thread::sleep(Duration::from_millis(200));
+    il_choisit(&d, HP);
+    c.parti();
+    c.assurer().map(drop).unwrap();
+    assert_eq!(sort_dans(&d), HP);
+    poser_code(&c, &d, PORTE);
+    assert_eq!(sort_dans(&d), XM6);
+}
+
+#[test]
+fn le_son_ne_va_pas_dans_un_casque_pris_par_le_telephone() {
+    let (c, d) = le_son_au_casque("son-tel");
+    poser_code(&c, &d, RETIRE);
+    std::thread::sleep(Duration::from_millis(200));
+    il_choisit(&d, HP);
+    d.memoire.lock().unwrap().son = 2;
+    poser_code(&c, &d, PORTE);
+    assert_eq!(sort_dans(&d), HP);
+}
+
+/// Le vrai pactl et le vrai WirePlumber : lancé par tools/essai-sortie.sh.
+#[test]
+#[ignore]
+fn le_son_revient_avec_un_vrai_pipewire() {
+    assert!(a_part() && std::env::var("PULSE_SERVER").is_ok_and(|s| s.contains("essai-sortie")), "jamais sur ses vraies sorties");
+    let pactl = |args: &str| {
+        let o = Command::new("pactl").env("LC_ALL", "C").args(args.split(' ')).output().unwrap();
+        assert!(o.status.success(), "pactl {args}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let attend = || std::thread::sleep(Duration::from_millis(700));
+    let actuelle = || pactl("get-default-sink");
+    // la sortie où joue le lecteur, par son nom
+    let joue_dans = || {
+        let flux = pactl("list short sink-inputs");
+        let n = flux.split_whitespace().nth(1).expect("aucun son").to_string();
+        let sorties = pactl("list short sinks");
+        sorties.lines().find(|l| l.split_whitespace().next() == Some(&*n)).and_then(|l| l.split_whitespace().nth(1)).unwrap().to_string()
+    };
+    for (s, v) in [(XM6, 8520), (HP, 22938)] {
+        pactl(&format!("set-sink-volume {s} {v}"));
+    }
+    pactl(&format!("set-sink-mute {HP} 1"));
+    pactl(&format!("set-default-sink {XM6}"));
+    let (c, d) = casque("vrai-pipewire", &[]);
+    c.assurer().map(drop).unwrap();
+    attend();
+    assert_eq!(joue_dans(), XM6);
+
+    poser_code(&c, &d, RETIRE);
+    attend();
+    pactl(&format!("set-default-sink {HP}"));
+    attend();
+    assert_eq!(joue_dans(), HP);
+    pactl(&format!("set-sink-volume {XM6} 60000"));
+    poser_code(&c, &d, PORTE);
+    attend();
+    assert_eq!((actuelle(), joue_dans()), (XM6.into(), XM6.into()));
+    assert!(pactl(&format!("get-sink-volume {XM6}")).contains(" 8520 "));
+    assert!(pactl(&format!("get-sink-volume {HP}")).contains(" 22938 "));
+    assert!(pactl(&format!("get-sink-mute {HP}")).ends_with("yes"));
+
+    pactl(&format!("set-default-sink {HP}"));
+    poser_code(&c, &d, RETIRE);
+    attend();
+    poser_code(&c, &d, PORTE);
+    attend();
+    assert_eq!(actuelle(), HP, "choisis casque sur la tête");
+
+    pactl(&format!("set-default-sink {XM6}"));
+    poser_code(&c, &d, RETIRE);
+    attend();
+    pactl(&format!("set-default-sink {ECRAN}"));
+    poser_code(&c, &d, PORTE);
+    attend();
+    assert_eq!(actuelle(), ECRAN);
 }
